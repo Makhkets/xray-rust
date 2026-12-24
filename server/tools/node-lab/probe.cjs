@@ -80,6 +80,7 @@ function request(path, data) {
 const webTransports = {
     grpc: {port: 24435, settings: {network: 'grpc', grpcSettings: {serviceName: 'example'}}},
     xhttp: {port: 24436, settings: {network: 'xhttp', xhttpSettings: {path: '/unit', mode: 'auto'}}},
+    ws: {port: 24437, settings: {network: 'ws', wsSettings: {path: '/socket', host: 'server.example'}}},
 };
 
 function startParams(custom, dual) {
@@ -111,7 +112,7 @@ function startParams(custom, dual) {
             inbounds.push({
                 ...inbound, tag: transport.toUpperCase(), port,
                 settings: {decryption: 'none', flow: '', clients: [{id, email: username}]},
-                streamSettings: {...inbounds[1].streamSettings, ...settings},
+                streamSettings: {...inbounds[transport === 'ws' ? 0 : 1].streamSettings, ...settings},
             });
         }
     }
@@ -193,7 +194,7 @@ async function echo(sock) {
 async function transfer(user, reality, legacy = false, web = null) {
     const security = reality ? 'reality' : 'tls';
     const port = web?.port || realityPort;
-    const settings = {serverName: 'server.example', fingerprint: reality || legacy ? 'firefox' : 'edge'};
+    const settings = {serverName: 'server.example', fingerprint: reality || legacy || web ? 'firefox' : 'edge'};
     if (reality) Object.assign(settings, {password: pair['Password (PublicKey)'], shortId});
     else Object.assign(settings, {disableSystemRoot: true, certificates: [{certificateFile: '/lab/ca.pem', usage: 'verify'}]});
     const client = {
@@ -331,7 +332,7 @@ async function main() {
         await transfer(id, false, true);
         console.log('PASS forced restart and REALITY plus local legacy TLS on one public port');
         for (const [transport, web] of Object.entries(webTransports)) {
-            await transfer(id, true, false, web);
+            await transfer(id, transport !== 'ws', false, web);
             console.log('PASS managed', transport, 'and RAW listeners together');
         }
         await start(!mounted, true, false, true);

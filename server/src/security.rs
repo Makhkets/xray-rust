@@ -101,7 +101,7 @@ fn load_pair(
     Ok(Arc::new(certified))
 }
 
-fn load_tls(cfg: &Tls, h2: bool) -> Result<Arc<ServerConfig>> {
+fn load_tls(cfg: &Tls, network: &str) -> Result<Arc<ServerConfig>> {
     ensure!(
         !cfg.certificates.is_empty(),
         "at least one TLS certificate is required"
@@ -150,12 +150,18 @@ fn load_tls(cfg: &Tls, h2: bool) -> Result<Arc<ServerConfig>> {
         );
         tls.alpn_protocols.push(alpn.as_bytes().to_vec());
     }
-    if h2 {
+    if matches!(network, "grpc" | "xhttp") {
         ensure!(
             tls.alpn_protocols.is_empty() || tls.alpn_protocols.iter().any(|a| a == b"h2"),
             "HTTP/2 listener requires h2 ALPN"
         );
         tls.alpn_protocols = vec![b"h2".to_vec()];
+    } else if network == "ws" {
+        ensure!(
+            tls.alpn_protocols.is_empty() || tls.alpn_protocols.iter().any(|a| a == b"http/1.1"),
+            "WebSocket requires HTTP/1.1 ALPN"
+        );
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
     Ok(Arc::new(tls))
 }
@@ -198,7 +204,10 @@ fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     let mut short_ids = Vec::new();
     for sid in &cfg.short_ids {
         ensure!(
-            !sid.is_empty()
+            // The profile parser limits the legacy empty encoding of
+            // eight zero bytes to a local gRPC listener. Still compare
+            // the complete short ID, exactly as with any other entry.
+            (!sid.is_empty() || (h2 && cfg.short_ids.len() == 1))
                 && sid.len().is_multiple_of(2)
                 && sid.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid short ID"
@@ -251,7 +260,7 @@ impl Security {
     pub fn from_stream(stream: &Stream) -> Result<Self> {
         let h2 = matches!(stream.network.as_str(), "grpc" | "xhttp");
         if let Some(tls) = &stream.tls_settings {
-            return Ok(Self::Tls(ArcSwap::from(load_tls(tls, h2)?)));
+            return Ok(Self::Tls(ArcSwap::from(load_tls(tls, &stream.network)?)));
         }
         load_reality(
             stream
@@ -264,10 +273,7 @@ impl Security {
     pub fn reload(&self, settings: &Stream) -> Result<()> {
         if let (Self::Tls(active), Some(cfg)) = (self, &settings.tls_settings) {
             // A failed renewal must never evict a working key pair.
-            active.store(load_tls(
-                cfg,
-                matches!(settings.network.as_str(), "grpc" | "xhttp"),
-            )?);
+            active.store(load_tls(cfg, &settings.network)?);
         }
         Ok(())
     }

@@ -28,7 +28,7 @@ struct Endpoints {
 }
 enum Channel {
     Raw(Carrier),
-    Http(Box<http2::WebStream>),
+    Http(Box<dyn Stream>),
 }
 impl Channel {
     fn stream(&mut self) -> &mut dyn Stream {
@@ -66,6 +66,7 @@ struct State {
     udp_slots: Arc<Semaphore>,
     udp_bytes: Arc<Semaphore>,
     http_bytes: Arc<Semaphore>,
+    websocket_slots: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
     separate_tls: Arc<Semaphore>,
@@ -169,6 +170,19 @@ impl Listener {
             Accepted::Secure(stream) => stream,
         };
         let endpoints = Endpoints { local, peer };
+        if let Some(ws) = &self.input.stream_settings.ws_settings {
+            let _slot = state.websocket_slots.clone().try_acquire_owned()?;
+            let conn = timeout_at(until, crate::websocket::accept(Box::new(stream), ws)).await??;
+            return self
+                .process(
+                    &state,
+                    endpoints,
+                    Channel::Http(Box::new(conn)),
+                    permit,
+                    until,
+                )
+                .await;
+        }
         if let Some(mode) = &self.http2 {
             if self.input.stream_settings.security == "tls" && stream.alpn() != b"h2" {
                 bail!("h2 not negotiated")
@@ -218,7 +232,7 @@ impl Listener {
         match request {
             Request::Fallback(prefix) => {
                 let Channel::Raw(mut stream) = channel else {
-                    bail!("no VLESS fallback on HTTP/2")
+                    bail!("no VLESS fallback on HTTP transports")
                 };
                 let fallbacks = &self.input.settings.fallbacks;
                 let target = fallbacks
@@ -327,11 +341,13 @@ impl Server {
         for (i, mut input) in profile.inbounds.into_iter().enumerate() {
             let http2 = http2::Mode::parse(&input.stream_settings)?;
             let routed = !profile.filters.is_empty();
-            let users = Arc::new(if http2.is_some() {
-                Users::for_http2(routed)
-            } else {
-                Users::with_routes(&input.settings.flow, routed)
-            });
+            let users = Arc::new(
+                if http2.is_some() || input.stream_settings.ws_settings.is_some() {
+                    Users::for_http(routed)
+                } else {
+                    Users::with_routes(&input.settings.flow, routed)
+                },
+            );
             for (j, user) in std::mem::take(&mut input.settings.clients)
                 .into_iter()
                 .enumerate()
@@ -350,8 +366,8 @@ impl Server {
                 users,
             }));
         }
-        let core =
-            Core::new(profile.core).map_err(|_| anyhow!("invalid upstream core configuration"))?;
+        let core = crate::egress::prepare_core(profile.core, &profile.egress)
+            .map_err(|_| anyhow!("invalid upstream core configuration"))?;
         Ok(Self {
             egress: profile.egress,
             filters: profile.filters,
@@ -399,6 +415,7 @@ impl Server {
             udp_slots: Arc::new(Semaphore::new(8192)),
             udp_bytes: Arc::new(Semaphore::new(16 * 1024 * 1024)),
             http_bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
+            websocket_slots: Arc::new(Semaphore::new(crate::websocket::MAX_CONNECTIONS)),
             sessions: Arc::new(Semaphore::new(32768)),
             handshakes: Arc::new(Semaphore::new(1024)),
             separate_tls: Arc::new(Semaphore::new(256)),

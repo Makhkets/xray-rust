@@ -4,6 +4,7 @@ import argparse
 import copy
 from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -314,7 +315,9 @@ class Lab:
         security = "reality" if mode == "reality" else "tls"
         settings = dict(serverName=server_name, fingerprint="firefox")
         if security == "reality":
-            settings.update(password=self.password, shortId=sid or self.sid)
+            if sid is None:
+                sid = self.sid
+            settings.update(password=self.password, shortId=sid)
         else:
             settings.update(disableSystemRoot=True, certificates=[dict(certificateFile=str(self.cert), usage="verify")])
         stream = dict(network="raw", security=security)
@@ -653,6 +656,88 @@ class Lab:
         finally:
             self.cfg = original
 
+    def websocket(self):
+        original = self.cfg
+        self.cfg = self.profile()
+        port = available()
+        transport = dict(network="ws", wsSettings=dict(path="/socket", host=NAME))
+        ws = copy.deepcopy(self.cfg["inbounds"][1])
+        ws.update(tag="WS", port=port, settings=dict(
+            decryption="none", clients=[dict(id=self.plain_uuid, email="plain")]))
+        ws["streamSettings"].update(transport)
+        ws["streamSettings"]["tlsSettings"].update(serverName=NAME)
+        self.cfg["inbounds"].append(ws)
+        try:
+            with self.run():
+                for path in ("/socket", "/socket?ed=2048"):
+                    web = dict(network="ws", wsSettings=dict(path=path, host=NAME))
+                    with self.client("tls", self.plain_uuid, "", port_override=port, transport=web) as proxy:
+                        self.exchange(proxy, False, 2 * 1024 * 1024 + 39)
+                        self.exchange(proxy, True, 131081)
+                        self.datagrams(proxy)
+                        with ThreadPoolExecutor(max_workers=6) as pool:
+                            jobs = [pool.submit(self.exchange, proxy, i % 2, 32779) for i in range(12)]
+                            for job in jobs:
+                                job.result()
+                    print("PASS TLS WebSocket", path, "TCP, TLS, UDP, concurrent streams", flush=True)
+                for path, host, user in [("/unknown", NAME, self.plain_uuid),
+                                         ("/socket", "else.example", self.plain_uuid),
+                                         ("/socket", NAME, str(uuid.uuid4()))]:
+                    web = dict(network="ws", wsSettings=dict(path=path, host=host))
+                    with self.client("tls", user, "", port_override=port, transport=web) as proxy:
+                        self.negative(proxy)
+                print("PASS WS path, host and account rejection", flush=True)
+            for update in ("flow", "alpn", "fallback", "settings"):
+                cfg = copy.deepcopy(self.cfg)
+                ib = cfg["inbounds"][-1]
+                if update == "flow":
+                    ib["settings"]["clients"][0]["flow"] = VISION
+                elif update == "alpn":
+                    ib["streamSettings"]["tlsSettings"]["alpn"] = ["h2"]
+                elif update == "fallback":
+                    ib["settings"]["fallbacks"] = [dict(dest=f"{LOCAL}:{self.http}")]
+                else:
+                    ib["streamSettings"]["network"] = "raw"
+                cmd = [self.server, "run", "-test", "-config", self.save(cfg, "unsupported.json")]
+                result = sp.run(cmd, capture_output=True, timeout=10)
+                check(result.returncode == 1, "invalid WS transport accepted")
+        finally:
+            self.cfg = original
+
+    def local_grpc(self):
+        cfg = self.profile()
+        inbound = cfg["inbounds"][2]
+        inbound["settings"] = dict(decryption="none",clients=[dict(id=self.plain_uuid,email="plain")])
+        stream = inbound["streamSettings"]
+        transport = dict(network="grpc", grpcSettings=dict(serviceName="service"))
+        stream.update(transport)
+        stream["realitySettings"].update(shortIds=[""],serverNames=[NAME])
+        cmd = [self.server, "run", "-config", self.save(cfg,"localgrpc.json"), "--test-loopback"]
+        with process(cmd, self.reality, self.log):
+            with self.client("reality",self.plain_uuid,"",sid="",transport=transport) as proxy:
+                self.exchange(proxy,True,82033)
+                self.datagrams(proxy)
+            with self.client("reality",self.plain_uuid,"",sid="1111",transport=transport) as proxy:
+                self.negative(proxy)
+        # A local target may already be served on the matching wildcard
+        # socket. Check the configuration only, never expose a test service.
+        cfg["inbounds"][1]["listen"]="0.0.0.0"
+        def verify(expected):
+            args = [self.server,"run","-test","-config",self.save(cfg,"localgrpc.json")]
+            result = sp.run(args,timeout=10,capture_output=True)
+            check(result.returncode == expected,"legacy short ID policy")
+        verify(0)
+        inbound["listen"]="0.0.0.0"
+        verify(1)
+        inbound["listen"]=LOCAL
+        stream["realitySettings"]["shortIds"]=["",self.sid]
+        verify(1)
+        stream["realitySettings"]["shortIds"]=[""]
+        stream.pop("grpcSettings")
+        stream["network"]="raw"
+        verify(1)
+        print("PASS local gRPC exact zero ID, wrong ID rejection and local-only enforcement",flush=True)
+
     def separate_tls(self):
         cfg = self.profile()
         inbound = cfg["inbounds"][2]
@@ -799,6 +884,100 @@ class Lab:
                 pass
         print("PASS TCP port change and loopback route, Go control, direct rejection and loop guard", flush=True)
 
+    def uniform_source(self):
+        source = "127.0.0.2"
+        tls_port, socks_port = available(), available()
+        check(len({tls_port, socks_port, self.tls}) == 3, "duplicate test port")
+        # A separate Go server refuses requests from every other IP. Its
+        # listeners exercise the actual proxy dials, including SOCKS UDP.
+        site = self.profile()["inbounds"][1]
+        site["port"] = tls_port
+        site["settings"].pop("fallbacks")
+        allowed = [dict(action="allow", ip=[f"{LOCAL}/32"], network=net, port=p)
+                   for net, p in (("tcp",self.echo),("tcp",self.encrypted),("udp", self.udp))]
+        allowed.append(dict(action="block",network="tcp,udp"))
+        backend = dict(inbounds=[site,dict(listen=LOCAL,port=socks_port,tag="SOCKS",protocol="socks",
+                     settings=dict(auth="noauth",udp=True,ip=LOCAL))],
+            outbounds=[dict(protocol="blackhole",tag="REJECT"),
+                       dict(protocol="freedom",tag="IP_OK",settings=dict(finalRules=allowed))],
+            routing=dict(rules=[dict(type="field", source=[f"{source}/32"], outboundTag="IP_OK")]))
+        cert_pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(self.cert.read_text())).hexdigest()
+        cfg = self.profile()
+        cfg.pop("api")
+        cfg["inbounds"] = [cfg["inbounds"][1]]
+        cfg["outbounds"] = [
+            dict(tag="DIRECT", protocol="freedom", sendThrough=source,
+                 settings=dict(finalRules=allowed,domainStrategy="UseIPv4"),
+                 streamSettings=dict(sockopt=dict(tcpNoDelay=True,tcpFastOpen=True))),
+            dict(tag="PROXY", protocol="socks", sendThrough=source,
+                 settings=dict(servers=[dict(address=LOCAL,port=socks_port)])),
+            dict(tag="VLESS", protocol="vless", sendThrough=source, settings=dict(vnext=[
+                 dict(address=LOCAL,port=tls_port,users=[dict(id=self.uuid,flow=VISION,encryption="none")])]),
+                 streamSettings=dict(network="raw",security="tls",
+                    tlsSettings=dict(serverName=NAME,fingerprint="firefox",pinnedPeerCertSha256=cert_pin))),
+            dict(tag="BLOCK", protocol="blackhole"),
+        ]
+        with process([self.xray,"run","-config",self.save(backend,"peers.json")],tls_port,self.log):
+            with endpoint(source=source) as tcp, endpoint(udp=True, source=source) as udp:
+                cfg["outbounds"][0]["settings"]["finalRules"] = [
+                    dict(action="allow", ip=[f"{LOCAL}/32"], network=net, port=p)
+                    for net,p in (("tcp",tcp),("udp",udp))] + [dict(action="block",network="tcp,udp")]
+                for tag in ("DIRECT","PROXY","VLESS"):
+                    cfg["routing"]["rules"] = [dict(type="field",network="tcp,udp",outboundTag=tag)]
+                    cmd = [self.server, "run", "--test-loopback", "-config", self.save(cfg,"source.json")]
+                    with process(cmd, self.tls, self.log), self.client("tls") as proxy:
+                        if tag == "DIRECT":
+                            with socks(proxy,tcp) as remote:
+                                remote.sendall(b"source")
+                                check(exact(remote,6)==b"source", "direct IP mismatch")
+                            self.datagrams(proxy,udp)
+                            self.negative(proxy)
+                        else:
+                            self.exchange(proxy,True,32777)
+                            self.datagrams(proxy)
+                    print("PASS shared source on",tag,"TCP and UDP",flush=True)
+            for ob in cfg["outbounds"][:-1]:
+                ob["sendThrough"] = "127.0.0.3"
+            for tag in ("PROXY","VLESS"):
+                cfg["routing"]["rules"][0]["outboundTag"] = tag
+                cmd = [self.server,"run","--test-loopback","-config",self.save(cfg,"source.json")]
+                with process(cmd,self.tls,self.log), self.client("tls") as proxy:
+                    self.negative(proxy)
+        print("PASS control peer rejected a different source",flush=True)
+
+        seen = threading.Event()
+        class Health(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(4)
+                line = self.request.recv(4096)
+                if self.client_address[0] == expected and b"/ready" in line:
+                    self.request.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    seen.set()
+        with Tcp((LOCAL,0),Health) as probe:
+            port = probe.server_address[1]
+            worker = threading.Thread(target=probe.serve_forever,args=(.02,),daemon=True)
+            worker.start()
+            try:
+                # Direct probes must originate at source. For each proxy,
+                # the backend itself only forwards probes from that IP.
+                allowed.insert(0,dict(action="allow", ip=[f"{LOCAL}/32"], network="tcp", port=port))
+                cfg["outbounds"][0]["settings"]["finalRules"] = allowed
+                for ob in cfg["outbounds"][:-1]:
+                    ob["sendThrough"] = source
+                with process([self.xray,"run","-config",self.save(backend,"peers.json")],tls_port,self.log):
+                    for tag in ("DIRECT","PROXY","VLESS"):
+                        expected = source if tag == "DIRECT" else LOCAL
+                        seen.clear()
+                        cfg["observatory"]=dict(subjectSelector=[tag], probeInterval="30s",
+                            probeURL=f"http://{LOCAL}:{port}/ready",enableConcurrency=True)
+                        cmd = [self.server,"run","--test-loopback","-config",self.save(cfg,"source.json")]
+                        with process(cmd,self.tls,self.log):
+                            check(seen.wait(5),"missing source-bound probe " + tag)
+                        print("PASS shared source on",tag,"health probe",flush=True)
+            finally:
+                probe.shutdown()
+                worker.join(3)
+
     def suite(self):
         self.native_udp()
         for port in (self.tls, self.reality):
@@ -868,9 +1047,12 @@ def main():
             lab.renew()
             lab.routed()
             lab.http2()
+            lab.websocket()
+            lab.local_grpc()
             lab.separate_tls()
             lab.unix_target()
             lab.egress_policy()
+            lab.uniform_source()
         except BaseException:
             for log in (lab.log, lab.path / "client.log"):
                 if log.exists():

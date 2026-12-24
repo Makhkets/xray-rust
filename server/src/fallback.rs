@@ -42,10 +42,33 @@ fn approved(target: &str, env: Option<&str>) -> Result<()> {
 }
 
 fn independent(raw: &str, names: &[String], test: bool, env: Option<&str>) -> Result<Destination> {
-    approved(raw, env)?;
     if let Ok(target) = raw.parse::<SocketAddr>() {
         ensure!(raw == target.to_string(), "noncanonical REALITY target");
         let ip = target.ip();
+        if !test && ip == ip.to_canonical() && crate::relay::allowed(ip, false) {
+            // A fixed external TLS endpoint must be bound to exactly one
+            // DNS name and port by an independent host-side approval.
+            let [name] = names else {
+                bail!("fixed TLS endpoint requires a single DNS name")
+            };
+            ensure!(
+                (target.port() == 443 || target.port() >= 1024)
+                    && name.contains('.')
+                    && !name.ends_with('.')
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+                    && matches!(
+                        rustls::pki_types::ServerName::try_from(name.as_str()),
+                        Ok(rustls::pki_types::ServerName::DnsName(_))
+                    ),
+                "invalid fixed TLS endpoint"
+            );
+            approved(&format!("{name}@{raw}"), env)?;
+            remote_only(&[target])?;
+            return Ok(Destination::Separate(target));
+        }
+        approved(raw, env)?;
         if ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST {
             ensure!(
                 matches!(target.port(), 443 | 16443) || (test && target.port() >= 1024),
@@ -59,6 +82,7 @@ fn independent(raw: &str, names: &[String], test: bool, env: Option<&str>) -> Re
         }
         Ok(Destination::Separate(target))
     } else {
+        approved(raw, env)?;
         ensure!(!test, "test mode requires loopback targets");
         let host = raw
             .strip_suffix(":443")
@@ -156,13 +180,15 @@ impl Plan {
                     && addr.ip().is_loopback()
                 {
                     ensure!(
-                        ib.listen == addr.ip()
-                            && ib.stream_settings.security == "tls"
+                        ib.stream_settings.security == "tls"
                             && matches!(ib.stream_settings.network.as_str(), "raw" | "tcp")
                             && !ib.stream_settings.sockopt.accept_proxy_protocol,
                         "REALITY loop or incompatible local listener"
                     );
-                    existing = Some(addr);
+                    ensure!(
+                        existing.replace(addr).is_none(),
+                        "multiple loopback TLS candidates"
+                    );
                 }
             }
         }
@@ -315,6 +341,36 @@ mod tests {
         assert!(target("192.168.3.2:443", true).is_err());
         assert!(target("127.0.0.1:31337", true).is_ok());
     }
+    #[test]
+    fn public_literal_is_pinned_to_a_single_approved_site_and_port() {
+        let endpoint = "1.1.1.1:8443";
+        let allow = r#"["web.example@1.1.1.1:8443"]"#;
+        let names = ["web.example".to_string()];
+        assert!(independent(endpoint, &names, false, Some(allow)).is_ok());
+        assert!(independent(endpoint, &names, true, Some(allow)).is_err());
+        assert!(independent(endpoint, &names, false, Some(r#"["1.1.1.1:8443"]"#)).is_err());
+        assert!(independent("1.1.1.1:443", &names, false, Some(allow)).is_err());
+        assert!(independent(endpoint, &["else.example".into()], false, Some(allow)).is_err());
+        assert!(independent(
+            endpoint,
+            &["web.example".into(), "else.example".into()],
+            false,
+            Some(allow)
+        )
+        .is_err());
+        for invalid in [
+            "10.1.2.3:8443",
+            "127.0.0.1:8443",
+            "1.1.1.1:22",
+            "169.254.169.254:8443",
+            "[::ffff:1.1.1.1]:8443",
+            "192.0.2.1:8443",
+        ] {
+            let grant = serde_json::to_string(&[format!("web.example@{invalid}")]).unwrap();
+            assert!(independent(invalid, &names, false, Some(&grant)).is_err());
+        }
+    }
+
     #[test]
     fn fails_closed_on_mixed_dns_and_local_addresses() {
         let a = "1.1.1.1:443".parse().unwrap();

@@ -48,7 +48,7 @@ pub enum Mode {
     },
 }
 
-fn simple_path(path: &str) -> bool {
+pub(crate) fn simple_path(path: &str) -> bool {
     path.len() <= 1024
         && path
             .bytes()
@@ -100,6 +100,7 @@ impl Mode {
             &stream.xhttp_settings,
         ) {
             ("raw" | "tcp", None, None) => return Ok(None),
+            ("ws", None, None) if stream.ws_settings.is_some() => return Ok(None),
             ("grpc", grpc, None) => {
                 let default = Grpc::default();
                 let g = grpc.as_ref().unwrap_or(&default);

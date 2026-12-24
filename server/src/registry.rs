@@ -51,7 +51,7 @@ impl Users {
             vision_allowed: true,
         }
     }
-    pub fn for_http2(routed: bool) -> Self {
+    pub fn for_http(routed: bool) -> Self {
         Self {
             vision_allowed: false,
             ..Self::with_routes("", routed)
@@ -407,8 +407,8 @@ mod tests {
         assert!(!b.find(&id).unwrap().vision);
     }
     #[test]
-    fn http2_denies_dynamic_vision_credentials() {
-        let users = Users::for_http2(false);
+    fn http_transports_deny_dynamic_vision_credentials() {
+        let users = Users::for_http(false);
         let id = Uuid::from_u128(1234);
         let client = |flow: &str| Client {
             id,

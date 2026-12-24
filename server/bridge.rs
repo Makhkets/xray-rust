@@ -19,10 +19,36 @@ pub type RouteFilters = std::collections::BTreeMap<u16, Vec<usize>>;
 pub struct Egress {
     pub sources: BTreeMap<String, IpAddr>,
     pub reenter: BTreeMap<String, (String, u16)>,
+    pub uniform: Option<std::net::Ipv4Addr>,
+}
+
+/// A SOCKS UDP relay must bind before announcing its port. The same
+/// protection as for the control connection verifies the bound IP.
+pub struct RelaySource(pub std::net::Ipv4Addr);
+
+pub(crate) fn bound_udp(
+    dialer: &TransportDialer,
+    ipv4: bool,
+) -> std::io::Result<Option<tokio::net::UdpSocket>> {
+    let Some(source) = dialer
+        .datagram_hop()
+        .and_then(|h| h.downcast_ref::<RelaySource>())
+    else {
+        return Ok(None);
+    };
+    if !ipv4 {
+        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+    }
+    let socket = std::net::UdpSocket::bind((source.0, 0))?;
+    xray_transport::protect_std_udp_socket(&socket, dialer.socket_protector())
+        .map_err(std::io::Error::other)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket).map(Some)
 }
 
 pub struct Engine {
     sources: BTreeMap<String, IpAddr>,
+    uniform: bool,
     rules: outbound::server_outbound_adapter::RuleTable,
     policy: super::policy::EffectivePolicy,
     router: Arc<OutboundRouter>,
@@ -51,6 +77,7 @@ impl Core {
             .probe_dns;
         Ok(Engine {
             sources: egress.sources,
+            uniform: egress.uniform.is_some(),
             rules: outbound::server_outbound_adapter::RuleTable::new(
                 &self.outbound_router,
                 notifications,
@@ -226,7 +253,7 @@ impl Engine {
 
     pub async fn open_tcp(&self, route: &Route) -> Result<BoxedTransportStream, CoreError> {
         let outbound = self.router.factory().cached_tcp_outbound(route.node)?;
-        if let Some(&ip) = self.sources.get(&route.tag) {
+        if let Some(&ip) = self.sources.get(&route.tag).filter(|_| !self.uniform) {
             let (outbound::TcpOutbound::Freedom(f), TargetAddr::Ip(peer)) =
                 (&outbound, &route.target.addr)
             else {

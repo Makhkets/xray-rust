@@ -54,6 +54,10 @@ impl<'a> ServerUdp<'a> {
                 "a dialerProxy hop carries these datagrams",
             ));
         };
+        #[cfg(feature = "server-adapter")]
+        if let Some(socket) = crate::server_adapter::bound_udp(dialer, ipv4)? {
+            return Ok(socket);
+        }
         let socket = std::net::UdpSocket::bind(if ipv4 { "0.0.0.0:0" } else { "[::]:0" })?;
         xray_transport::protect_std_udp_socket(&socket, dialer.socket_protector())
             .map_err(io::Error::other)?;

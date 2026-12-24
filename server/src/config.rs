@@ -38,6 +38,8 @@ pub struct Tls {
     #[serde(default, rename = "rejectUnknownSni")]
     pub reject_unknown_sni: bool,
     // These are client share-link hints, never server transport settings.
+    #[serde(rename = "serverName")]
+    _client_server_name: Option<String>,
     #[serde(rename = "fingerprint")]
     _client_fingerprint: Option<String>,
 }
@@ -112,6 +114,7 @@ pub struct Stream {
     pub reality_settings: Option<Reality>,
     pub grpc_settings: Option<crate::http2::Grpc>,
     pub xhttp_settings: Option<crate::http2::Xhttp>,
+    pub ws_settings: Option<crate::websocket::Settings>,
     #[serde(default)]
     pub sockopt: ListenOptions,
 }
@@ -179,12 +182,19 @@ fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
     let stream = &input.stream_settings;
     let web = crate::http2::Mode::parse(stream)?;
     let acc = &input.settings;
-    if web.is_some() {
+    if let Some(ws) = &stream.ws_settings {
+        ensure!(
+            stream.network == "ws" && stream.security == "tls",
+            "WebSocket requires TLS"
+        );
+        ws.check()?;
+    }
+    if web.is_some() || stream.ws_settings.is_some() {
         ensure!(
             acc.fallbacks.is_empty()
                 && acc.flow.is_empty()
                 && acc.clients.iter().all(|c| c.flow.is_empty()),
-            "HTTP/2 requires plain VLESS without per-account Vision or HTTP fallbacks"
+            "HTTP transports require plain VLESS without per-account Vision or HTTP fallbacks"
         );
     }
     ensure!(
@@ -197,6 +207,16 @@ fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
             ensure!(
                 acc.fallbacks.is_empty(),
                 "use the REALITY target for legacy TLS"
+            );
+            let ids = &stream
+                .reality_settings
+                .as_ref()
+                .expect("checked REALITY")
+                .short_ids;
+            ensure!(
+                ids.iter().all(|s| !s.is_empty())
+                    || (ids.len() == 1 && stream.network == "grpc" && input.listen.is_loopback()),
+                "empty short ID is restricted to legacy local gRPC"
             );
         }
         _ => bail!("missing TLS or REALITY settings, or unsupported transport"),

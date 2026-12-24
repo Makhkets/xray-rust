@@ -11,8 +11,8 @@ in this directory are the only code compiled inside the client core. The
 server workspace and its dependency lock are independent.
 
 Release 0.1.0 uses in-process TLS targets only. Version 0.1.1 adds
-opt-in separate TLS services, local PROXY listeners, TCP Fast Open,
-source binding for direct connections and port-only re-dispatch. Upgrading
+WebSocket over TLS, opt-in separate TLS services, local PROXY listeners,
+TCP Fast Open, IP source binding and port-only re-dispatch. Upgrading
 the source tree does not replace a running executable. Match each
 binary to the documentation from its own tag.
 
@@ -158,6 +158,7 @@ A shared profile can change multiple nodes at once.
 | --- | --- |
 | Inbound | VLESS v0, UUID, level 0, decryption none, TCP/RAW over TLS or REALITY, optional xtls-rprx-vision |
 | HTTP/2 | VLESS without Vision over gRPC Tun and TunMulti, XHTTP stream-one and the default REALITY auto client with no split download settings |
+| WebSocket | VLESS without Vision over TLS and HTTP/1.1, binary messages, Xray early data, TCP and UDP |
 | TLS | Multiple PEM file or inline key pairs, SNI selection, optional strict SAN checking, ALPN and local fallbacks, one-minute or SIGHUP reload |
 | REALITY | Explicit SNI list and short IDs, X25519, local TLS target and opt-in dedicated TLS services |
 | Data | TCP, native UDP and UDP-only XUDP associations with bounded destinations. Direct connections reject nonpublic addresses |
@@ -169,12 +170,41 @@ Local traffic tests require an explicit <code>--test-loopback</code> flag. It
 requires all listeners to be local and is rejected with a managed config
 source. It is never a deployment option.
 
+## WebSocket over TLS
+
+Set network to <code>ws</code>, security to <code>tls</code> and supply
+<code>wsSettings</code>. An empty settings object selects the root path.
+An example is <code>{"path":"/socket","host":"server.example"}</code>.
+Use a simple absolute path and an optional literal DNS host without a
+port. The HTTP Host check accepts the same name with an optional port.
+The listener negotiates HTTP/1.1. Use a valid TLS certificate for the
+client SNI. The TLS serverName field is client metadata. It does not
+override certificate selection or rejectUnknownSni.
+
+The [WebSocket handshake](https://docs.rs/tokio-tungstenite/0.30.0/tokio_tungstenite/fn.accept_hdr_async_with_config.html)
+has an 8 KiB request limit and a four-second deadline within the normal
+handshake budget. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)
+masking, fragmentation, ping and close handling use tungstenite. Messages
+are binary and limited to 128 KiB. Up to 2,048 WS connections share the
+normal session budget. A client may supply up to 4 KiB of initial VLESS
+bytes as one unpadded base64url subprotocol token. Only the client uses
+the Xray path option <code>?ed=2048</code>. Keep the server path literal.
+This listener ignores forwarded HTTP address headers. It rejects
+Vision, HTTP fallbacks, custom extensions in wsSettings and cleartext.
+
 ## Separate TLS services
 
 The default REALITY target is an explicit loopback RAW TLS inbound of
 the same process. This supports existing TLS users on the same public
 port, including original peer attribution. It needs no additional
 configuration. Use a valid local certificate and explicit DNS name.
+An existing RAW TLS wildcard listener of the same address family can
+also accept that loopback connection. Keep internal sites on loopback.
+
+An older gRPC listener bound to loopback can specify a single empty
+short ID. Go encodes this as eight zero bytes. The library still checks
+the full ID. This form is rejected on publicly bound, RAW and other
+listeners and in a list containing additional IDs.
 
 Sites managed by a different service require an independent opt-in on
 the host. Set <code>XRAY_SERVER_REALITY_TARGETS</code> in the server
@@ -193,6 +223,13 @@ Without an exact match the server rejects the profile before listening.
   serverNames. Only a client offering that same SNI can reach the site.
   Resolution rejects empty, mixed private/public and local answers.
   Connections use the validated addresses directly.
+* A fixed public IP requires exactly one DNS name in serverNames and
+  an approval of the form <code>name@IP:port</code> in the same list.
+  An IP address alone cannot authorize it. The port must be 443 or
+  at least 1024. The destination must be remote and the offered SNI
+  must match the name. Authorize only a dedicated TLS service after
+  independently checking its address, port and certificate. The forwarder
+  passes TLS through to the site without terminating that connection.
 * For a local Unix TLS site use an absolute canonical .sock path and
   xver 1. The dedicated origin receives a PROXY v1 address header.
   Mount only the intended site socket or protected site directory.
@@ -223,12 +260,21 @@ Give each of the following outbound and loopback entries a unique tag
 without leading or trailing whitespace. The server rejects ambiguous
 bindings before it loads the routing table.
 
-* A tagged, plain freedom outbound can specify one literal, assigned IP
-  in sendThrough. Use this only in direct and blackhole profiles without
+* A tagged, plain freedom outbound can specify its own literal, assigned IP
+  in sendThrough. Use individual sources only in direct and blackhole profiles without
   custom DNS, detours or extra socket options. Both TCP and UDP bind to
   the address. Resolution is constrained to its family. The server
   checks the local interfaces at startup and keeps finalRules in force.
   A missing source or failed bind never falls back to another address.
+* A profile with SOCKS or RAW/TCP VLESS over TLS can set the same IPv4
+  sendThrough on every outbound except blackhole. This includes any
+  freedom entries. Keep SOCKS on its default transport. The server
+  installs the binding on the core's dialer, including health probes,
+  and also binds the SOCKS UDP relay before it announces its port.
+  Mixed sources, missing sources, custom DNS, reverse, mux and detours
+  are rejected in this mode. Direct entries may use UseIPv4 or ForceIPv4,
+  finalRules, tcpFastOpen and tcpNoDelay. Check both the TCP source and
+  the UDP relay at the receiving end before deployment.
 * A non-default freedom outbound with a port-only redirect such as
   <code>:443</code> can point its sockopt.dialerProxy to a tagged loopback
   outbound. For TCP, the server re-evaluates the new port using the
@@ -236,9 +282,9 @@ bindings before it loads the routing table.
   repeated redirects at eight hops. Other redirect shapes and UDP on
   this path are rejected.
 
-Neither of these specialized outbounds can be used as a dialer for
-another transport or as a probe subject. The normal client parser and
-client dialers remain unchanged.
+Individual source policies and port redirects cannot act as transport
+dialers or probe subjects. The common IPv4 policy permits probes.
+The normal client parser and client dialers remain unchanged.
 
 ## Load and routing checks
 
@@ -300,7 +346,7 @@ python3 server/tools/egress.py --public-https --binary "$bin"
 
 This is a candidate for isolated integration tests. A successful config check
 alone does not demonstrate feature parity or production reliability. VLESS
-encryption, reverse mode, general TCP Mux, WebSocket and QUIC listeners,
+encryption, reverse mode, general TCP Mux, Shadowsocks and Hysteria listeners,
 arbitrary fallback destinations, public PROXY listeners and dynamic creation of
 listeners are outside this package. The HTTP/2 adapter bounds gRPC
 messages at 256 KiB and accepts simple service and method paths.

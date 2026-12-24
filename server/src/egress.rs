@@ -3,8 +3,42 @@
 use crate::config::valid_name;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::net::IpAddr;
-use xray_core_rs::server_adapter::Egress;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
+use xray_core_rs::server_adapter::{Egress, RelaySource};
+use xray_core_rs::{Core, CoreError};
+use xray_transport::{SocketHandle, SocketProtector, TransportDialer};
+
+struct Binding(Ipv4Addr);
+
+impl SocketProtector for Binding {
+    fn protect(&self, handle: SocketHandle) -> io::Result<()> {
+        use nix::sys::socket::{bind, getsockname, SockaddrIn, SockaddrStorage};
+        let fd = i32::try_from(handle.raw()).map_err(io::Error::other)?;
+        let address: SockaddrStorage = getsockname(fd)?;
+        let Some(local) = address.as_sockaddr_in() else {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        };
+        if local.port() == 0 && local.ip().is_unspecified() {
+            bind(fd, &SockaddrIn::from(SocketAddrV4::new(self.0, 0)))?;
+        }
+        let bound: SockaddrIn = getsockname(fd)?;
+        if bound.ip() != self.0 {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_core(cfg: xray_config::CoreConfig, plan: &Egress) -> Result<Core, CoreError> {
+    let Some(ip) = plan.uniform else {
+        return Core::new(cfg);
+    };
+    let dialer = TransportDialer::system_with_socket_protector(Some(Arc::new(Binding(ip))))?
+        .with_datagram_hop(Arc::new(RelaySource(ip)));
+    Core::with_transport_dialer_and_tun_options(cfg, Arc::new(dialer), Default::default())
+}
 
 fn keys(value: &Value, allowed: &[&str]) -> bool {
     value
@@ -68,9 +102,94 @@ fn separate_from_core(cfg: &Value, target: &str) -> Result<()> {
     Ok(())
 }
 
+// A single IP shared by every non-blocking outbound can be installed
+// directly on the core's dialer, including its health probes. Refuse mixed
+// policies, detours, custom DNS and transports with independent sockets.
+fn common_source(root: &Value, outbounds: &[Value], test: bool) -> Result<Egress> {
+    ensure!(
+        root.get("dns").is_none() && root.get("reverse").is_none(),
+        "shared sendThrough cannot be combined with custom DNS or reverse"
+    );
+    let mut result = Egress::default();
+    for ob in outbounds {
+        if ob["protocol"] == "blackhole" {
+            ensure!(
+                ob.get("sendThrough").is_none(),
+                "unexpected blackhole source"
+            );
+            continue;
+        }
+        let name = tag(ob)?;
+        ensure!(
+            unambiguous(outbounds, name)
+                && keys(
+                    ob,
+                    &[
+                        "protocol",
+                        "tag",
+                        "sendThrough",
+                        "settings",
+                        "streamSettings"
+                    ]
+                ),
+            "shared sendThrough requires unique unchained outbounds"
+        );
+        let Some(IpAddr::V4(ip)) = ob["sendThrough"].as_str().and_then(|s| s.parse().ok()) else {
+            anyhow::bail!("all non-blocking outbounds must specify a single IPv4 source")
+        };
+        ensure!(
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && ip.is_loopback() == test
+                && result.uniform.is_none_or(|v| v == ip),
+            "inconsistent shared sendThrough source"
+        );
+        let ss = &ob["streamSettings"];
+        let settings = &ob["settings"];
+        let supported = match ob["protocol"].as_str() {
+            Some("socks") => ob.get("streamSettings").is_none(),
+            Some("vless") => {
+                matches!(ss["network"].as_str(), Some("tcp" | "raw"))
+                    && ss["security"] == "tls"
+                    && keys(ss, &["network", "security", "tlsSettings"])
+            }
+            Some("freedom") => {
+                ob.get("settings")
+                    .is_none_or(|v| keys(v, &["finalRules", "domainStrategy"]))
+                    && settings
+                        .get("domainStrategy")
+                        .is_none_or(|s| s == "UseIPv4" || s == "ForceIPv4")
+                    && ob.get("streamSettings").is_none_or(|v| {
+                        keys(v, &["sockopt"]) && keys(&v["sockopt"], &["tcpFastOpen", "tcpNoDelay"])
+                    })
+            }
+            _ => false,
+        };
+        ensure!(supported, "unsupported shared sendThrough transport");
+        result.uniform = Some(ip);
+        result.sources.insert(name.to_owned(), IpAddr::V4(ip));
+    }
+    Ok(result)
+}
+
 pub(crate) fn take(root: &mut Value, test: bool) -> Result<Egress> {
     let mut result = Egress::default();
     let outbounds = root["outbounds"].as_array().context("missing outbounds")?;
+    if outbounds.iter().any(|o| {
+        o.get("sendThrough").is_some() && matches!(o["protocol"].as_str(), Some("vless" | "socks"))
+    }) {
+        let plan = common_source(root, outbounds, test)?;
+        for ob in root["outbounds"]
+            .as_array_mut()
+            .context("missing outbounds")?
+        {
+            ob.as_object_mut()
+                .context("invalid outbound")?
+                .remove("sendThrough");
+        }
+        return Ok(plan);
+    }
     for (index, ob) in outbounds.iter().enumerate() {
         if let Some(s) = ob.get("sendThrough") {
             let name = tag(ob)?;
@@ -208,6 +327,51 @@ pub(crate) fn check_sources(egress: &Egress, test: bool) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn uniform_binding_covers_every_dial_or_rejects_the_profile() {
+        let base = json!({"outbounds":[
+            {"tag":"D","protocol":"freedom","sendThrough":"192.0.2.10",
+             "settings":{"domainStrategy":"UseIPv4"},"streamSettings":{"sockopt":{"tcpFastOpen":true}}},
+            {"tag":"S","protocol":"socks","sendThrough":"192.0.2.10"},
+            {"tag":"V","protocol":"vless","sendThrough":"192.0.2.10",
+             "streamSettings":{"network":"raw","security":"tls","tlsSettings":{}}},
+            {"tag":"B","protocol":"blackhole"}],
+            "observatory":{"subjectSelector":["D","S","V"]}});
+        let mut good = base.clone();
+        let plan = take(&mut good, false).unwrap();
+        assert_eq!(plan.uniform, Some(Ipv4Addr::new(192, 0, 2, 10)));
+        assert_eq!(plan.sources.len(), 3);
+        assert!(good["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o.get("sendThrough").is_none()));
+        for (index, key, value) in [
+            (0, "sendThrough", json!(null)),
+            (0, "sendThrough", json!("192.0.2.11")),
+            (0, "settings", json!({"domainStrategy":"UseIPv6"})),
+            (0, "streamSettings", json!({"sockopt":{"dialerProxy":"V"}})),
+            (1, "tag", json!("D")),
+            (1, "proxySettings", json!({"tag":"V"})),
+            (1, "streamSettings", json!({"network":"quic"})),
+            (
+                2,
+                "streamSettings",
+                json!({"network":"grpc","security":"tls"}),
+            ),
+            (3, "sendThrough", json!("192.0.2.10")),
+        ] {
+            let mut cfg = base.clone();
+            cfg["outbounds"][index][key] = value;
+            let before = cfg.clone();
+            assert!(take(&mut cfg, false).is_err());
+            assert_eq!(cfg, before);
+        }
+        let mut cfg = base;
+        cfg["dns"] = json!({});
+        assert!(take(&mut cfg, false).is_err());
+    }
 
     #[test]
     fn binds_only_unambiguous_direct_sources() {

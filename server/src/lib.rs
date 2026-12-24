@@ -29,4 +29,5 @@ mod udp;
 mod unix_tls;
 pub mod vless;
 pub mod webhook;
+mod websocket;
 pub mod wire_io;
