@@ -181,7 +181,9 @@ At most 129 interval starts can be compiled per profile.
 
 The server bounds concurrent accepted sockets at 32768, handshakes at
 1024 and outgoing UDP associations at 8192, with a 16 MiB budget for
-queued UDP payloads. A legacy forwarded connection occupies two accepted
+queued UDP payloads. While handshakes are full each listener waits with
+at most one pending socket. The TCP listen queue requests 65535 slots,
+subject to the namespace's somaxconn. A legacy forwarded connection occupies two accepted
 sockets. Size a canary against the actual mix of connections, client
 registries, DNS and egress routes. Watch failures and memory headroom.
 Check file-backed certificate rotation by sending SIGHUP to the core and

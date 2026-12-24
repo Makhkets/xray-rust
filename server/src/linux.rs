@@ -85,7 +85,9 @@ impl ListenOptions {
         socket.set_nonblocking(true)?;
         socket.set_reuse_address(true)?;
         socket.bind(&addr.into())?;
-        socket.listen(1024)?;
+        // Let Linux clamp the queue to this namespace's somaxconn. A
+        // rolling restart can reconnect many clients to one listener.
+        socket.listen(u16::MAX.into())?;
         Ok(TcpListener::from_std(socket.into())?)
     }
 }

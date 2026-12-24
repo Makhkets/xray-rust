@@ -112,6 +112,19 @@ impl State {
     }
 }
 
+// Backpressure a reconnect burst at the accept loop. Each listener holds
+// at most one pending socket here, and shutdown still interrupts the wait.
+async fn handshake_slot(
+    limit: &Arc<Semaphore>,
+    stop: &CancellationToken,
+) -> Option<OwnedSemaphorePermit> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        permit = limit.clone().acquire_owned() => permit.ok(),
+    }
+}
+
 impl Listener {
     async fn handle(
         self: Arc<Self>,
@@ -281,7 +294,7 @@ impl Listener {
                         Err(err)=>return Err(err.into()),
                     };
                     let Ok(session)=state.sessions.clone().try_acquire_owned() else{continue};
-                    let Ok(handshake)=state.handshakes.clone().try_acquire_owned() else{continue};
+                    let Some(handshake)=handshake_slot(&state.handshakes, &stop).await else{break};
                     let input=self.clone();
                     let state=state.clone();
                     tasks.spawn(async move{
@@ -431,5 +444,30 @@ impl Server {
             bail!("listener stopped unexpectedly")
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handshake_capacity_waits_for_release_and_obeys_shutdown() {
+        let gate = Arc::new(Semaphore::new(1));
+        let stop = CancellationToken::new();
+        let held = handshake_slot(&gate, &stop).await.unwrap();
+        let next = handshake_slot(&gate, &stop);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(held);
+        let acquired = next.await.unwrap();
+        let pending = handshake_slot(&gate, &stop);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        stop.cancel();
+        assert!(pending.await.is_none());
+        drop(acquired);
+        assert_eq!(gate.available_permits(), 1);
+        assert!(handshake_slot(&gate, &stop).await.is_none());
     }
 }
