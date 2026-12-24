@@ -21,7 +21,7 @@ async fn run() -> Result<()> {
         return Ok(());
     };
     let raw = cli::read(&options.source).await?;
-    let (raw, plan) = compat::split(raw, options.loopback)?;
+    let (raw, plan) = compat::split_source(raw, options.loopback, &options.source)?;
     let profile = config::parse_source(&raw, &options.dirs, options.loopback, &options.source)?;
     drop(raw);
     let server = Server::prepare(profile, options.loopback)?;

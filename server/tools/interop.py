@@ -545,12 +545,12 @@ class Lab:
             check(exact(sock, 2) == b"\0\0", "authentication failed before routing")
             check(not sock.recv(1), "blocked data reached client")
 
-    def managed(self):
+    def managed(self, mixed=None, env=None):
         # The real node passes a single-use endpoint in -config, not a file.
         name = "rwint-" + secrets.token_hex(10)
         token = secrets.token_hex(32)
         uri = "/internal/get-config?token=" + token
-        cfg = self.profile()
+        cfg = self.profile() if mixed is None else copy.deepcopy(mixed)
         cfg["geodata"] = dict(core=dict(url="https://build.example/core", sha256="0" * 64))
         hook = "/internal/webhook?token=" + token
         cfg["outbounds"].append(dict(tag="RW_TB_OUTBOUND_BLOCK", protocol="blackhole"))
@@ -589,9 +589,9 @@ class Lab:
             args = [self.server, "-config", "@" + name + ":" + uri, "-format", "json"]
             with ThreadPoolExecutor(max_workers=1) as pool:
                 worker = pool.submit(provide)
-                with process(args, self.tls, self.log):
+                with process(args, self.tls, self.log, env=env):
                     worker.result(timeout=9)
-                    if self.args.sdk:
+                    if mixed is not None or self.args.sdk:
                         self.sdk("health")
                     self.fallback(self.reality, "http/1.1", b"local-http1")
                     event = pool.submit(webhook)
@@ -605,8 +605,8 @@ class Lab:
                         raise AssertionError("webhook was not deduplicated")
                     except TimeoutError:
                         pass
-                    if self.args.sdk:
-                        self.sdk("disable-blocker")
+                    if mixed is not None or self.args.sdk:
+                        self.sdk("mixed-disable-blocker" if mixed is not None else "disable-blocker")
                     print("PASS local rule notification, deduplication and plugin shutdown", flush=True)
                     # Private egress stays forbidden even from local test clients.
                     with self.client("tls") as proxy:

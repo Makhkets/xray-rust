@@ -17,6 +17,7 @@ the source tree does not replace a running executable. Match each
 binary to the documentation from its own tag. Version 0.1.2 accepts
 multi-record ClientHello messages and adds host-side capacity settings.
 Version 0.1.3 adds an opt-in [mixed profile](#mixed-profile) mode.
+Version 0.1.4 checks file limits and accepts the managed blocker in mixed mode.
 
 ## Build and test
 
@@ -391,8 +392,12 @@ Rust binary. This mode requires the managed Handler and Stats services.
 Supported additions are one Shadowsocks 2022 listener using
 <code>2022-blake3-aes-256-gcm</code> and a nonempty multi-user list,
 and one Hysteria 2 listener with TLS. Routing is static in mixed mode.
-Each process maintains its own balancer and probes. Webhooks and live
-rule removal require a different configuration. Check all transports,
+Each process maintains its own balancer and probes. Version 0.1.4 accepts
+the single managed BitTorrent blocking notification bound to the local
+socket and token used to fetch the profile. Both processes keep the rule.
+The API forwards removal of the blocker outbound to the helper. Other
+notifications and live rule removal are unsupported. Reload the profile
+for changes to static rules. Check all transports,
 user updates, usage and public exits before confirming a trial.
 
 ## Limits

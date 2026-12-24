@@ -119,17 +119,55 @@ pub fn maybe_exec() -> Result<()> {
 }
 
 pub fn split(input: String, loopback: bool) -> Result<(String, Option<Plan>)> {
+    split_source(input, loopback, "")
+}
+
+pub fn split_source(input: String, loopback: bool, source: &str) -> Result<(String, Option<Plan>)> {
     if std::env::var_os(PATH).is_none() && std::env::var_os(SHA).is_none() {
         return Ok((input, None));
     }
     let raw: Value = serde_json::from_str(&xray_config::strip_json_comments(&input))
         .map_err(|_| anyhow::anyhow!("invalid mixed profile"))?;
     drop(input);
-    let (main, plan) = partition(raw, loopback)?;
+    let (main, plan) = partition_source(raw, loopback, source)?;
     Ok((serde_json::to_string(&main)?, Some(plan)))
 }
 
-fn partition(mut root: Value, loopback: bool) -> Result<(Value, Plan)> {
+#[cfg(test)]
+fn partition(root: Value, loopback: bool) -> Result<(Value, Plan)> {
+    partition_source(root, loopback, "")
+}
+
+// The node adds this rule after receiving the panel's profile. Validate
+// the callback before making a copy for the pinned secondary process.
+fn validate_hooks(root: &Value, rules: &[Value], source: &str) -> Result<()> {
+    let mut hooks = crate::webhook::Plan::default();
+    for (index, rule) in rules.iter().enumerate() {
+        let Some(hook) = rule.get("webhook") else {
+            continue;
+        };
+        let tag = crate::webhook::BLOCK;
+        ensure!(
+            index > 0
+                && !hooks.enabled()
+                && rule["outboundTag"] == tag
+                && rule["protocol"] == json!(["bittorrent"])
+                && rules.iter().filter(|r| r["outboundTag"] == tag).count() == 1
+                && root["outbounds"].as_array().is_some_and(|outputs| {
+                    let mut matches = outputs.iter().filter(|ob| ob["tag"] == tag);
+                    matches
+                        .next()
+                        .is_some_and(|ob| ob["protocol"] == "blackhole")
+                        && matches.next().is_none()
+                }),
+            "unsupported mixed rule notification"
+        );
+        hooks.register(source, index, hook.clone())?;
+    }
+    Ok(())
+}
+
+fn partition_source(mut root: Value, loopback: bool, source: &str) -> Result<(Value, Plan)> {
     let allowed = [
         "api",
         "inbounds",
@@ -163,10 +201,10 @@ fn partition(mut root: Value, loopback: bool) -> Result<(Value, Plan)> {
     ensure!(
         rules
             .first()
-            .is_some_and(|r| r["outboundTag"] == "REMNAWAVE_API" && r["inboundTag"] == json!([API]))
-            && rules.iter().all(|r| r.get("webhook").is_none()),
+            .is_some_and(|r| r["outboundTag"] == "REMNAWAVE_API" && r["inboundTag"] == json!([API])),
         "unsupported mixed management rules"
     );
+    validate_hooks(&root, rules, source)?;
     let inputs = root["inbounds"].take();
     let mut native = Vec::new();
     let mut other = Vec::new();
@@ -535,6 +573,52 @@ mod tests {
         cfg["inbounds"].as_array_mut().unwrap().pop();
         assert!(partition(cfg, true).is_err());
     }
+    #[test]
+    fn mixed_blocker_requires_exact_managing_endpoint() {
+        let mut cfg = config();
+        let source = "@lab:/internal/get-config?token=bound";
+        cfg["outbounds"] = json!([{"tag":crate::webhook::BLOCK,"protocol":"blackhole"}]);
+        let rule = json!({
+            "outboundTag":crate::webhook::BLOCK, "protocol":["bittorrent"],
+            "webhook":{"url":"@lab:/internal/webhook?token=bound","deduplication":5}
+        });
+        cfg["routing"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(rule.clone());
+        let (native, plan) = partition_source(cfg.clone(), true, source).unwrap();
+        let helper: Value = serde_json::from_slice(&plan.data).unwrap();
+        assert_eq!(native["routing"]["rules"][1], rule);
+        assert_eq!(helper["routing"]["rules"][1], rule);
+        assert!(partition(cfg.clone(), true).is_err());
+        for (ptr, value) in [
+            (
+                "/routing/rules/1/webhook/url",
+                json!("@else:/internal/webhook?token=bound"),
+            ),
+            (
+                "/routing/rules/1/webhook/url",
+                json!("@lab:/internal/webhook?token=wrong"),
+            ),
+            (
+                "/routing/rules/1/webhook/url",
+                json!("https://example.org/hook"),
+            ),
+            ("/routing/rules/1/outboundTag", json!("DIRECT")),
+            ("/routing/rules/1/protocol", json!(["dns"])),
+            ("/outbounds/0/protocol", json!("freedom")),
+        ] {
+            let mut other = cfg.clone();
+            *other.pointer_mut(ptr).unwrap() = value;
+            assert!(
+                partition_source(other, true, source).is_err(),
+                "accepted {ptr}"
+            );
+        }
+        cfg["routing"]["rules"].as_array_mut().unwrap().push(rule);
+        assert!(partition_source(cfg, true, source).is_err());
+    }
+
     #[test]
     fn merge_unique_people_and_latest_online_times() {
         let row = |email: &str, last_seen: i64, size: i64| s::UserStat {

@@ -164,6 +164,7 @@ class Mixed:
         check(child.returncode == 0 or lab.args.stock, "graceful exit")
         if not lab.args.stock:
             self.supervised(args, env)
+            lab.managed(self.cfg, env)
 
 
 def main():

@@ -144,6 +144,12 @@ impl HandlerService for Management {
             .iter()
             .position(|(out, _)| out == tag)
             .ok_or_else(missing)?;
+        if let Some(peer) = &self.peer {
+            peer.handler()
+                .remove_outbound(req.into_inner())
+                .await
+                .map_err(compat::status)?;
+        }
         self.engine.remove_rule(index).map_err(|_| missing())?;
         hooks.disable();
         Ok(Response::new(h::RemoveOutboundResponse {}))

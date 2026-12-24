@@ -149,7 +149,7 @@ async function check() {
         await api.router.rawClient.removeRule({ruleTag: 'routeA'});
         assert.equal((await route(38)).OutboundTag, 'DIRECT');
         assert.equal((await route(44)).OutboundTag, 'BLOCK');
-    } else if (op === 'disable-blocker') {
+    } else if (op === 'disable-blocker' || op === 'mixed-disable-blocker') {
         const route = () => api.router.rawClient.testRoute({
             RoutingContext: {InboundTag: tag, Network: 2, TargetDomain: 'dest.example',
                              TargetPort: 443, Protocol: 'bittorrent'},
@@ -160,6 +160,12 @@ async function check() {
         const info = await api.router.rawClient.listRule({});
         assert.ok(info.rules.some(item => item.ruleTag === 'mail' && item.tag === 'BLOCK'));
         assert.ok(!info.rules.some(item => item.tag === 'RW_TB_OUTBOUND_BLOCK'));
+        if (op === 'mixed-disable-blocker') {
+            await assert.rejects(api.router.rawClient.removeRule({ruleTag: 'mail'}), /UNIMPLEMENTED.*mixed profile/);
+            const unchanged = await api.router.rawClient.listRule({});
+            assert.ok(unchanged.rules.some(item => item.ruleTag === 'mail' && item.tag === 'BLOCK'));
+            return;
+        }
         await api.router.rawClient.removeRule({ruleTag: 'mail'});
         const changed = await api.router.rawClient.listRule({});
         assert.ok(!changed.rules.some(item => item.ruleTag === 'mail'));
