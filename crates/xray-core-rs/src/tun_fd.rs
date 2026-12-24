@@ -1597,14 +1597,17 @@ mod platform {
                 let mut received = [0; 8];
                 assert_eq!(peer.recv(&mut received).unwrap(), 2);
             }
-            let stats = loop {
-                let stats = tun.stats().await;
-                if stats.tun_fd_write_calls >= 3 {
-                    break stats;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tun.stats().await.tun_fd_write_calls < 3 {
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            };
+            })
+            .await
+            .expect("the pump reports all three writes");
             runtime.stop().await;
+            // A live snapshot can read the batch counter before the third
+            // write and the call counter afterwards. Sample after both joins.
+            let stats = tun.stats().await;
 
             assert_eq!(stats.tun_fd_write_calls, 3);
             assert_eq!(stats.tun_fd_write_batch_packets, 3);
