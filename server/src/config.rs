@@ -77,9 +77,13 @@ pub struct Reality {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Keepalive {
+pub struct ListenOptions {
     pub tcp_keep_alive_idle: Option<u64>,
     pub tcp_keep_alive_interval: Option<u64>,
+    #[serde(default)]
+    pub tcp_congestion: String,
+    #[serde(default)]
+    pub tcp_user_timeout: u32,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +96,7 @@ pub struct Stream {
     pub grpc_settings: Option<crate::http2::Grpc>,
     pub xhttp_settings: Option<crate::http2::Xhttp>,
     #[serde(default)]
-    pub sockopt: Keepalive,
+    pub sockopt: ListenOptions,
 }
 
 #[derive(Deserialize)]
@@ -186,15 +190,7 @@ fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
             "invalid or duplicate local fallback"
         );
     }
-    for n in [
-        stream.sockopt.tcp_keep_alive_idle,
-        stream.sockopt.tcp_keep_alive_interval,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ensure!((1..=32767).contains(&n), "invalid TCP keepalive duration");
-    }
+    stream.sockopt.check(input.listen)?;
     Ok(())
 }
 

@@ -3,6 +3,11 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../.."
+case "$#:${1:-}" in
+    0:) xanmod=no ;;
+    1:--xanmod) xanmod=yes; : "${XRAY_XANMOD_CACHE:?set XRAY_XANMOD_CACHE to the verified offline .deb directory}" ;;
+    *) echo 'Usage: server/tools/verify.sh [--xanmod]' >&2; exit 1 ;;
+esac
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 [[ "$(uname -sm)" == "Linux x86_64" ]] || { echo "The reference is pinned to Linux amd64" >&2; exit 1; }
@@ -50,6 +55,7 @@ cargo test --locked --manifest-path server/Cargo.toml
 bash server/tools/build-release.sh
 bin="${CARGO_TARGET_DIR:-server/target}/release/xray-rust-server"
 "$bin" version
+"$bin" platform
 timeout -k 15s 5m python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
 timeout -k 15s 5m python3 server/tools/load.py --binary "$bin" --users 10000 --active 128
 timeout -k 15s 5m python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 128
@@ -57,4 +63,7 @@ for version in 3.4.6 3.4.5 3.4.4 3.4.1; do
     timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin" "$version"
 done
 timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin" 3.4.6 --bind-canary
+if [[ "$xanmod" == yes ]]; then
+    python3 -BS server/tools/xanmod-lab/boot.py --binary "$bin" --sdk "$NODE_PATH" --cache "$XRAY_XANMOD_CACHE"
+fi
 sha256sum "$bin"

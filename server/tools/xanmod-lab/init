@@ -1,0 +1,32 @@
+#!/bin/busybox sh
+# This is PID 1 on an ephemeral guest with no host storage or network card.
+set -eu
+export PATH=/bin:/usr/bin HOME=/tmp LANG=C.UTF-8 NO_COLOR=1
+export NODE_PATH=/app/node_modules PYTHONHOME=/usr
+export XRAY_REFERENCE=/bin/xray OPENSSL_CONF=/etc/openssl.cnf
+BB=/bin/busybox
+$BB mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+finish() {
+    echo 'Stopping disposable guest'
+    /bin/busybox reboot -f
+}
+trap finish EXIT
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+$BB mount -t tmpfs -o mode=1777,size=384m tmpfs /tmp
+$BB ip link set dev lo up
+$BB ip addr show dev lo
+release="$($BB uname -r)"
+echo "Booted $release"
+case "$release" in
+    *-x64v2-xanmod*) ;;
+    *) exit 2 ;;
+esac
+for module in inet_diag tcp_diag; do
+    $BB insmod "/lib/modules/$release/kernel/net/ipv4/$module.ko"
+done
+ulimit -n 65536
+cd /app
+/usr/bin/python3 -BSu /app/guest.py
+echo "XANMOD-GUEST-PASS $release"

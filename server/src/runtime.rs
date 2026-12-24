@@ -8,7 +8,6 @@ use crate::security::{Accepted, Security};
 use crate::vless::{self, Command, Request};
 use crate::wire_io::Carrier;
 use anyhow::{anyhow, bail, Context, Result};
-use socket2::{SockRef, TcpKeepalive};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -134,17 +133,6 @@ impl Listener {
             peer
         };
         stream.set_nodelay(true)?;
-        let opts = &self.input.stream_settings.sockopt;
-        if opts.tcp_keep_alive_idle.is_some() || opts.tcp_keep_alive_interval.is_some() {
-            let mut keepalive = TcpKeepalive::new();
-            if let Some(t) = opts.tcp_keep_alive_idle {
-                keepalive = keepalive.with_time(Duration::from_secs(t))
-            }
-            if let Some(t) = opts.tcp_keep_alive_interval {
-                keepalive = keepalive.with_interval(Duration::from_secs(t))
-            }
-            SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
-        }
         let stream = match timeout_at(until, self.security.accept(stream)).await?? {
             Accepted::Legacy {
                 socket,
@@ -361,8 +349,9 @@ impl Server {
             let addr = SocketAddr::new(ib.listen, ib.port);
             sockets.push((
                 listener.clone(),
-                TcpListener::bind(addr)
-                    .await
+                ib.stream_settings
+                    .sockopt
+                    .listen(addr)
                     .context("bind VLESS listener")?,
             ));
             users.insert(ib.tag.clone(), listener.users.clone());

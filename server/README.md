@@ -46,6 +46,31 @@ abstract socket form of <code>-config</code> supplied by remnanode. Keep the
 node's process namespace private. A local process with the same UID or root
 can access its management socket.
 
+## Linux and XanMod
+
+The same amd64 executable runs on stock Linux and XanMod. It inherits the
+network namespace's TCP congestion control. To see the kernel release,
+the default algorithm read from a real socket and the available
+algorithms, run <code>xray-rust-server platform</code> in the same container
+and as the same user as the service. Kernel selection and sysctls stay
+under host administration.
+
+An inbound can explicitly select a TCP algorithm and set a user timeout
+in milliseconds in <code>streamSettings.sockopt</code>. For example,
+<code>{"tcpCongestion":"bbr","tcpUserTimeout":30000}</code> applies to
+that TCP listener. Both settings are optional. If an algorithm is requested
+the server checks the namespace's available list and tries the socket
+option in <code>run -test</code>. Missing or disallowed algorithms fail
+before binding. Keepalive durations are in seconds. Outbound options use
+the original Rust core. TCP congestion control does not set UDP policy.
+
+The [XanMod guest lab](tools/xanmod-lab/README.md) boots pinned LTS and
+mainline kernels without installing them on the host. It checks TCP
+algorithms on established inbound and outbound connections, default BBR,
+VLESS, management, UDP and concurrent users. Run this in the update gate
+with <code>--xanmod</code> or enable it for every preview and apply in
+this checkout with <code>git config --local xray.verifyXanmod true</code>.
+
 ## Remnawave Node integration
 
 [The node lab](tools/node-lab/run.sh) runs a pinned Remnawave Node
@@ -230,7 +255,8 @@ A detached checkout protects Git state. It still runs build scripts from
 the parent. Use a disposable Linux build environment without production
 credentials. For an isolated runner set <code>XRAY_VERIFY_WRAPPER</code>
 to an executable that receives the absolute candidate directory followed by
-<code>bash server/tools/verify.sh</code> and propagates the check's exit status.
+<code>bash server/tools/verify.sh</code> and the optional <code>--xanmod</code>
+argument. Pass through the arguments and propagate the check's exit status.
 The default runner executes the command in the candidate directory.
 Verification includes traffic tests, small synthetic load tests and the pinned node lab above. Use a clean loopback
 network for tests. Run bulk Vision benchmarks separately from the client

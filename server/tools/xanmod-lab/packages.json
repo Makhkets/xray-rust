@@ -1,0 +1,17 @@
+{
+  "6.18.62-x64v2-xanmod1": {
+    "filename": "pool/main/l/linux-upstream/linux-image-6.18.62-x64v2-xanmod1_6.18.62-x64v2-xanmod1-0~20261107.gdd88d16_amd64.deb",
+    "sha256": "a9b89e43b8517ae6ff9bf30d71337dc1a2eb626ec1fd60eec981b897ddb18813",
+    "kernel": "0b79615549170cc1ad4a589e86208300c1fd6f202fe0aa4ba91a312cc9cf187d"
+  },
+  "6.18.69-x64v2-xanmod2": {
+    "filename": "pool/main/l/linux-upstream/linux-image-6.18.69-x64v2-xanmod2_6.18.69-x64v2-xanmod2-0~20261219.g7f0cccf_amd64.deb",
+    "sha256": "4ad54823510a983dc23daf91ea4999eec6fa3e308b377c2444ad166f142eb8c7",
+    "kernel": "63e2f37a86f84af430041a5cfbdc30dcd25652903ba65a1acd2e3bedb3ae9824"
+  },
+  "7.3.10-x64v2-xanmod2": {
+    "filename": "pool/main/l/linux-upstream/linux-image-7.3.10-x64v2-xanmod2_7.3.10-x64v2-xanmod2-0~20261219.g5e1366b_amd64.deb",
+    "sha256": "70788fc51bbd104b531ec917e0aceea5248e1d221ffa0c24917e09775dcef8ea",
+    "kernel": "2d712a3640104bc8448f7d9a820ca0f5eab81dc317b8eaffffe974f4f1a861f3"
+  }
+}

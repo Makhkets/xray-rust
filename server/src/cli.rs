@@ -19,7 +19,13 @@ pub struct Options {
 }
 
 pub fn arguments(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|s| s == "platform") {
+        args.next();
+        ensure!(args.next().is_none(), "platform takes no arguments");
+        println!("{}", crate::linux::platform()?);
+        return Ok(None);
+    }
     let mut source = None;
     let mut dirs = Vec::new();
     let (mut check, mut loopback) = (false, false);
@@ -35,6 +41,7 @@ pub fn arguments(args: impl IntoIterator<Item = String>) -> Result<Option<Option
             }
             "--help" | "-h" | "help" => {
                 println!("xray-rust-server [run] [-test] -config <FILE|stdin:> [-format json] [--geodata-dir DIR]");
+                println!("xray-rust-server platform");
                 return Ok(None);
             }
             "run" => {}

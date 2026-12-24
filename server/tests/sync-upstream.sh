@@ -9,7 +9,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_EMAIL=test@example.invalid GIT_AUTHOR_NAME=fixture
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL" GIT_COMMITTER_NAME=fixture
-unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE XRAY_VERIFY_WRAPPER
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE XRAY_VERIFY_WRAPPER REQUIRE_KERNEL
 mkdir -p "$HOME" "$tmp/bin"
 export REAL_GIT="$(command -v git)"
 export SIMULATED_UPSTREAM="$tmp/source"
@@ -41,6 +41,10 @@ cat > server/tools/verify.sh <<'CHECK'
 set -euo pipefail
 [[ -f server/feature ]]
 [[ "$(cat client)" != broken ]]
+if [[ -n "${REQUIRE_KERNEL:-}" ]]; then
+    [[ "$*" == --xanmod ]]
+    [[ "$REQUIRE_KERNEL" == pass ]]
+fi
 CHECK
 echo feature > server/feature
 git add server
@@ -75,6 +79,16 @@ preview() {
 }
 update safe
 preview
+export REQUIRE_KERNEL=pass
+sync_test --check --xanmod
+grep -q -- '--xanmod$' "$tmp/output"
+unchanged
+git config --local xray.verifyXanmod true
+preview
+grep -q -- '--xanmod$' "$tmp/output"
+export REQUIRE_KERNEL=fail
+reject --apply --expect "$tip" --expect-tree "$tree"
+export REQUIRE_KERNEL=pass
 reject --apply
 grep -q 'apply requires' "$tmp/output"
 reject --apply --expect "$base" --expect-tree "$tree"
@@ -116,4 +130,4 @@ grep -q 'server directory' "$tmp/output"
 git remote set-url upstream https://example.invalid/untrusted.git
 reject --check
 grep -q 'unexpected upstream' "$tmp/output"
-echo "PASS preview, clean apply, repeat, SHA and tree drift, history rewind, dirty tree, broken tests, merge conflict, collision, remote"
+echo "PASS preview, XanMod gate, clean apply, repeat, SHA and tree drift, history rewind, dirty tree, broken tests, merge conflict, collision, remote"

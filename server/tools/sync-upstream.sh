@@ -8,15 +8,17 @@ mode=check
 expect=
 expected_tree=
 refresh=no
+xanmod=auto
 while (( $# )); do
     case "$1" in
         --check) mode=check ;;
         --apply) mode=apply ;;
         --refresh-lock) refresh=yes ;;
+        --xanmod) xanmod=true ;;
         --expect) shift; expect="${1:-}" ;;
         --expect-tree) shift; expected_tree="${1:-}" ;;
         -h|--help)
-            echo "Usage: server/tools/sync-upstream.sh [--check | --apply] [--expect FULL_SHA] [--expect-tree TREE_SHA] [--refresh-lock]"
+            echo "Usage: server/tools/sync-upstream.sh [--check | --apply] [--expect FULL_SHA] [--expect-tree TREE_SHA] [--refresh-lock] [--xanmod]"
             exit 0 ;;
         *) fail "unknown argument $1" ;;
     esac
@@ -29,6 +31,10 @@ fi
 cd "$(dirname "$0")/../.."
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
+if [[ "$xanmod" == auto ]]; then
+    xanmod="$(git config --type=bool --default=false --get xray.verifyXanmod)" ||
+        fail 'invalid xray.verifyXanmod setting'
+fi
 base="$(git rev-parse HEAD)"
 clean_server() {
     [[ "$(git branch --show-current)" == server ]] || fail 'check out server first'
@@ -99,11 +105,13 @@ tree_hash="$(candidate rev-parse 'HEAD^{tree}')"
 [[ -z "$expected_tree" || "$expected_tree" == "$tree_hash" ]] || fail 'previewed tree changed, run --check again'
 git merge-base --is-ancestor "$base" "$head" || fail 'candidate discarded server history'
 git merge-base --is-ancestor "$tip" "$head" || fail 'candidate discarded upstream history'
+verify=(bash server/tools/verify.sh)
+if [[ "$xanmod" == true ]]; then verify+=(--xanmod); fi
 if [[ -n "${XRAY_VERIFY_WRAPPER:-}" ]]; then
     # A local runner can provide an isolated build namespace and toolchain.
-    "$XRAY_VERIFY_WRAPPER" "$tree" bash server/tools/verify.sh
+    "$XRAY_VERIFY_WRAPPER" "$tree" "${verify[@]}"
 else
-    (cd "$tree" && bash server/tools/verify.sh)
+    (cd "$tree" && "${verify[@]}")
 fi
 [[ "$(candidate rev-parse HEAD)" == "$head" ]] || fail 'verification changed candidate HEAD'
 [[ -z "$(candidate status --porcelain --untracked-files=normal)" ]] || fail 'verification modified the candidate'
@@ -115,5 +123,6 @@ if [[ "$mode" == apply ]]; then
 else
     printf 'Verified preview. To apply, run server/tools/sync-upstream.sh --apply --expect %s --expect-tree %s' "$tip" "$tree_hash"
     if [[ "$refresh" == yes ]]; then printf ' --refresh-lock'; fi
+    if [[ "$xanmod" == true ]]; then printf ' --xanmod'; fi
     printf '\n'
 fi
