@@ -389,12 +389,16 @@ async fn fin_wait_2_flow_is_reset_at_the_linger_with_no_other_input() {
     );
     assert_eq!(tun.stats().await.active_tcp_flows, 1);
 
-    // The turn that saw FIN-WAIT-2 ran within a second of the app's ACK.
-    tokio::time::sleep_until(start + TUN_TCP_LINGER + Duration::from_secs(2)).await;
-    assert!(
-        drain_reset(tun).await,
-        "the app was not told the flow is gone"
-    );
+    // The bridge may still accept uploads until uplinkOnly expires (1 s).
+    // The following housekeeping turn starts the linger. Give the timer
+    // wheel a few milliseconds for rounding and wait for the actual reset.
+    let deadline = start + TUN_TCP_LINGER + Duration::from_millis(2_010);
+    tokio::time::timeout_at(
+        deadline,
+        receive_segment(tun, |flags, _| flags & TCP_RST != 0),
+    )
+    .await
+    .expect("the app was not told the flow is gone");
     assert_eq!(tun.stats().await.active_tcp_flows, 0);
     core.stop().await.unwrap();
 }
