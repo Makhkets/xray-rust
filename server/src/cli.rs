@@ -4,12 +4,10 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{client::conn::http1, Request};
 use hyper_util::rt::TokioIo;
 use std::io::Read;
-use std::os::{
-    linux::net::SocketAddrExt,
-    unix::net::{SocketAddr, UnixStream},
-};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::net::UnixStream;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -101,6 +99,16 @@ pub async fn read(source: &str) -> Result<String> {
     }
 }
 
+pub(crate) async fn node_stream(path: &str) -> Result<UnixStream> {
+    let socket = UnixStream::connect(format!("\0{path}")).await?;
+    let uid = socket.peer_cred()?.uid();
+    ensure!(
+        uid == 0 || uid == std::fs::metadata("/proc/self")?.uid(),
+        "unexpected node UID"
+    );
+    Ok(socket)
+}
+
 // Abstract Unix sockets are local to the network namespace. A node-supplied
 // URI must never be treated as an HTTP URL, followed as a redirect or logged.
 async fn from_node(source: &str) -> Result<String> {
@@ -120,10 +128,7 @@ async fn from_node(source: &str) -> Result<String> {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
         "bad token syntax"
     );
-    let addr = SocketAddr::from_abstract_name(path)?;
-    let socket = tokio::task::spawn_blocking(move || UnixStream::connect_addr(&addr)).await??;
-    socket.set_nonblocking(true)?;
-    let io = TokioIo::new(tokio::net::UnixStream::from_std(socket)?);
+    let io = TokioIo::new(node_stream(path).await?);
     let (mut sender, connection) = http1::handshake(io).await?;
     tokio::spawn(async move {
         let _ = connection.await;

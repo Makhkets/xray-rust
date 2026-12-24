@@ -20,7 +20,7 @@ async fn run() -> Result<()> {
         return Ok(());
     };
     let raw = cli::read(&options.source).await?;
-    let profile = config::parse(&raw, &options.dirs, options.loopback)?;
+    let profile = config::parse_source(&raw, &options.dirs, options.loopback, &options.source)?;
     drop(raw);
     let server = Server::prepare(profile, options.loopback)?;
     if options.check {

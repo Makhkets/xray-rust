@@ -44,6 +44,7 @@ pub struct Services {
 
 #[derive(Clone)]
 pub struct Management {
+    pub hooks: Option<Arc<crate::webhook::Hooks>>,
     pub engine: Arc<Engine>,
     pub users: Arc<BTreeMap<String, Arc<Users>>>,
     pub meters: Arc<Meters>,
@@ -102,6 +103,26 @@ pub async fn serve(
 
 #[tonic::async_trait]
 impl HandlerService for Management {
+    async fn remove_outbound(
+        &self,
+        req: Request<h::RemoveOutboundRequest>,
+    ) -> Reply<h::RemoveOutboundResponse> {
+        // Only the ephemeral blackhole inserted by remnanode is removable.
+        // Leave the immutable outbound graph and all configured egresses intact.
+        let tag = &req.get_ref().tag;
+        if tag != crate::webhook::BLOCK {
+            return Err(Status::unimplemented("static outbound"));
+        }
+        let hooks = self.hooks.as_ref().ok_or_else(missing)?;
+        let index = self
+            .rules
+            .iter()
+            .position(|(out, _)| out == tag)
+            .ok_or_else(missing)?;
+        self.engine.remove_rule(index).map_err(|_| missing())?;
+        hooks.disable();
+        Ok(Response::new(h::RemoveOutboundResponse {}))
+    }
     async fn alter_inbound(
         &self,
         req: Request<h::AlterInboundRequest>,
@@ -303,6 +324,22 @@ fn nonempty(s: &str) -> Option<&str> {
 
 #[tonic::async_trait]
 impl RoutingService for Management {
+    async fn remove_rule(
+        &self,
+        req: Request<r::RemoveRuleRequest>,
+    ) -> Reply<r::RemoveRuleResponse> {
+        let tag = &req.get_ref().rule_tag;
+        if tag.is_empty() {
+            return Err(invalid());
+        }
+        let index = self
+            .rules
+            .iter()
+            .position(|(_, name)| name == tag)
+            .ok_or_else(missing)?;
+        self.engine.remove_rule(index).map_err(|_| missing())?;
+        Ok(Response::new(r::RemoveRuleResponse {}))
+    }
     async fn test_route(&self, req: Request<r::TestRouteRequest>) -> Reply<r::RoutingContext> {
         let req = req.into_inner();
         if req.publish_result {
@@ -429,8 +466,10 @@ impl RoutingService for Management {
     }
     async fn list_rule(&self, _: Request<r::ListRuleRequest>) -> Reply<r::ListRuleResponse> {
         let rules = self
-            .rules
-            .iter()
+            .engine
+            .rule_ids()
+            .into_iter()
+            .filter_map(|i| self.rules.get(i))
             .map(|(tag, rule_tag)| r::ListRuleItem {
                 tag: tag.clone(),
                 rule_tag: rule_tag.clone(),

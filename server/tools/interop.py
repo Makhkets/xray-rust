@@ -316,12 +316,40 @@ class Lab:
                 self.sdk("add", identity)
         print("PASS Remnawave SDK add, list, traffic, online, reset, revoke, legacy IP and routing", flush=True)
 
+    def native_udp(self):
+        with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as sock:
+            header = (b"\0" + uuid.UUID(self.plain_uuid).bytes + b"\0\x02" + struct.pack("!H", self.udp)
+                      + b"\x01" + socket.inet_aton(LOCAL))
+            for byte in header:
+                sock.sendall(bytes([byte]))
+            check(exact(sock, 2) == b"\0\0", "fragmented VLESS header")
+            for n in (16, 1400, 4073):
+                packet = struct.pack("!H", n) + os.urandom(n)
+                sock.sendall(packet[:1])
+                sock.sendall(packet[1:])
+                check(exact(sock, n + 2) == packet, "native UDP response mismatch")
+        print("PASS fragmented VLESS header and native UDP framing", flush=True)
+
+    def simulate_block(self):
+        with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as sock:
+            header = (b"\0" + uuid.UUID(self.plain_uuid).bytes + b"\0\x01" + struct.pack("!H", self.echo)
+                      + b"\x01" + socket.inet_aton(LOCAL))
+            sock.sendall(header + b"\x13BitTorrent protocol" + bytes(48))
+            check(exact(sock, 2) == b"\0\0", "authentication failed before routing")
+            check(not sock.recv(1), "blocked data reached client")
+
     def managed(self):
         # The real node passes a single-use endpoint in -config, not a file.
         name = "rwint-" + secrets.token_hex(10)
         token = secrets.token_hex(32)
         uri = "/internal/get-config?token=" + token
-        body = json.dumps(self.cfg).encode()
+        cfg = self.profile()
+        cfg["geodata"] = dict(core=dict(url="https://build.example/core", sha256="0" * 64))
+        hook = "/internal/webhook?token=" + token
+        cfg["outbounds"].append(dict(tag="RW_TB_OUTBOUND_BLOCK", protocol="blackhole"))
+        cfg["routing"]["rules"].insert(1, dict(protocol=["bittorrent"], outboundTag="RW_TB_OUTBOUND_BLOCK",
+                                                webhook=dict(url="@" + name + ":" + hook, deduplication=5)))
+        body = json.dumps(cfg).encode()
         with socket.socket(socket.AF_UNIX) as server:
             server.settimeout(8)
             server.bind("\0" + name)
@@ -335,6 +363,22 @@ class Lab:
                     client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                                    b"Connection: close\r\nContent-Length: " + str(len(body)).encode()
                                    + b"\r\n\r\n" + body)
+            def webhook():
+                client, _ = server.accept()
+                with client:
+                    client.settimeout(4)
+                    request = client.makefile("rb")
+                    check(request.readline() == f"POST {hook} HTTP/1.1\r\n".encode(), "unexpected webhook")
+                    headers = {}
+                    for line in iter(request.readline, b""):
+                        if line == b"\r\n":
+                            break
+                        key, val = line.decode().split(":", 1)
+                        headers[key.lower()] = val.strip()
+                    event = json.loads(request.read(int(headers["content-length"])))
+                    check(event["outboundTag"] == "RW_TB_OUTBOUND_BLOCK" and event["email"] == "plain"
+                          and event["protocol"] == "bittorrent", "incorrect rule notification")
+                    client.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             args = [self.server, "-config", "@" + name + ":" + uri, "-format", "json"]
             with ThreadPoolExecutor(max_workers=1) as pool:
                 worker = pool.submit(provide)
@@ -343,6 +387,20 @@ class Lab:
                     if self.args.sdk:
                         self.sdk("health")
                     self.fallback(self.reality, "http/1.1", b"local-http1")
+                    event = pool.submit(webhook)
+                    self.simulate_block()
+                    event.result(timeout=9)
+                    self.simulate_block()
+                    server.settimeout(.3)
+                    try:
+                        duplicate, _ = server.accept()
+                        duplicate.close()
+                        raise AssertionError("webhook was not deduplicated")
+                    except TimeoutError:
+                        pass
+                    if self.args.sdk:
+                        self.sdk("disable-blocker")
+                    print("PASS local rule notification, deduplication and plugin shutdown", flush=True)
                     # Private egress stays forbidden even from local test clients.
                     with self.client("tls") as proxy:
                         self.negative(proxy)
@@ -350,6 +408,7 @@ class Lab:
         print("PASS managed abstract socket, node CLI, private destination rejection", flush=True)
 
     def suite(self):
+        self.native_udp()
         for port in (self.tls, self.reality):
             self.fallback(port, "http/1.1", b"local-http1")
             self.fallback(port, "h2", b"local-h2")

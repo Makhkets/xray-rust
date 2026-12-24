@@ -45,6 +45,37 @@ abstract socket form of <code>-config</code> supplied by remnanode. Keep the
 node's process namespace private. A local process with the same UID or root
 can access its management socket.
 
+## Remnawave Node integration
+
+[The node lab](tools/node-lab/run.sh) runs the pinned Remnawave Node 3.4.6
+Linux amd64 image on loopback only. It creates a disposable CA, mTLS and
+JWT keys, starts the original node through s6 and serves the candidate
+binary over a private HTTPS endpoint. It checks rejection of an incorrect
+digest, installation, node health, TLS and REALITY transfers to an isolated
+SOCKS server, REST user changes, traffic accounting, a restart without
+downloading again, and a return to the bundled Go binary with a new transfer.
+
+~~~sh
+bash server/tools/node-lab/run.sh server/target/release/xray-rust-server
+~~~
+
+Use Docker in an isolated builder. A rootless runner can instead set
+<code>XRAY_NODE_LAB_RUNNER</code> to a trusted executable accepting the
+temporary fixture directory. It must mount it read-only at /lab in a
+disposable copy of the exact image, run /bin/sh /lab/entry.sh as PID 1
+with an isolated network and propagate the exit status. Never mount a
+Docker socket or production files inside the node.
+
+The node's custom core configuration is a <code>geodata.core</code>
+object with an HTTPS <code>url</code> to the raw Linux binary and the
+lowercase hex <code>sha256</code> of that binary. Use an isolated profile
+and a URL pinned to a verified build. Keep all other geodata entries.
+A failed download or checksum can leave the old core serving normally.
+Confirm the active version, binary hash, direct traffic and management
+after each change. Removing only the core entry and restarting restores
+the bundled binary in the tested image. Recheck the version and traffic.
+A shared profile can change multiple nodes at once.
+
 ## Scope of the test
 
 | Capability | Coverage |
@@ -53,7 +84,7 @@ can access its management socket.
 | TLS | PEM key and one certificate chain, supported cipher selection, ALPN and local HTTP fallbacks, refresh on a one-minute interval |
 | REALITY | Explicit SNI list and short IDs, X25519, mandatory loopback TLS target on the same node, legacy TLS client compatibility |
 | Data | TCP, native UDP and UDP-only XUDP associations with bounded destinations. Direct connections reject nonpublic addresses |
-| Control | Node config via HTTP on an abstract Unix socket, local Xray gRPC user updates, online and traffic counters, system health and routing queries |
+| Control | Node config via HTTP on an abstract Unix socket, local Xray gRPC user updates, online and traffic counters, system health, routing queries, local rule notifications and blocker removal |
 | Verification | Go Xray client, TLS trust and name checks, binary payload comparison both ways, UDP echo, credential denial, revocation in flight, SDK and managed startup |
 
 Local traffic tests require an explicit <code>--test-loopback</code> flag. It
@@ -90,7 +121,10 @@ server/tools/sync-upstream.sh --check
 The script fetches the parent main branch and prints its exact commit.
 It builds the merge in a detached worktree and runs
 [verify.sh](tools/verify.sh). If the preview succeeds, review the diff,
-then run the command it prints with <code>--apply --expect FULL_SHA</code>.
+then run the command it prints with
+<code>--apply --expect FULL_SHA --expect-tree TREE_SHA</code>.
+These hashes bind both the parent revision and the full merged file tree,
+including the result of any lockfile refresh.
 That repeats verification and fast-forwards the local server branch only.
 A conflict, an unexpected origin for upstream, new server files in upstream,
 a failing check, or a changing local checkout prevents promotion. To exercise
@@ -108,6 +142,10 @@ credentials. For an isolated runner set <code>XRAY_VERIFY_WRAPPER</code>
 to an executable that receives the absolute candidate directory followed by
 <code>bash server/tools/verify.sh</code> and propagates the check's exit status.
 The default runner executes the command in the candidate directory.
+Verification includes the pinned node lab above. Use a clean loopback
+network for tests. The client and server require separate build caches.
+With <code>CARGO_TARGET_DIR</code> set, verification places client artifacts
+in its parent/ subdirectory and server artifacts directly in it.
 
 Inspect the verified branch before publishing. To advance both remote refs
 together, confirm the mirror is an ancestor of your branch, then use an

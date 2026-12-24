@@ -79,6 +79,20 @@ async function check() {
             const metric = await raw.getStats({name: prefix + '>>>traffic>>>uplink'});
             assert.ok(metric.stat.value >= 4096);
         }
+    } else if (op === 'disable-blocker') {
+        const route = () => api.router.rawClient.testRoute({
+            RoutingContext: {InboundTag: tag, Network: 2, TargetDomain: 'dest.example',
+                             TargetPort: 443, Protocol: 'bittorrent'},
+        });
+        assert.equal((await route()).OutboundTag, 'RW_TB_OUTBOUND_BLOCK');
+        await api.handler.rawClient.removeOutbound({tag: 'RW_TB_OUTBOUND_BLOCK'});
+        assert.equal((await route()).OutboundTag, 'DIRECT');
+        const info = await api.router.rawClient.listRule({});
+        assert.ok(info.rules.some(item => item.ruleTag === 'mail' && item.tag === 'BLOCK'));
+        assert.ok(!info.rules.some(item => item.tag === 'RW_TB_OUTBOUND_BLOCK'));
+        await api.router.rawClient.removeRule({ruleTag: 'mail'});
+        const changed = await api.router.rawClient.listRule({});
+        assert.ok(!changed.rules.some(item => item.ruleTag === 'mail'));
     } else if (op === 'remove') {
         await unwrap(api.handler.removeUser(tag, username));
         assert.equal(await count(), 2);

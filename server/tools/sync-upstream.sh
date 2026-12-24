@@ -6,20 +6,26 @@ umask 077
 fail() { printf 'sync-upstream: %s\n' "$*" >&2; exit 1; }
 mode=check
 expect=
+expected_tree=
 refresh=no
 while (( $# )); do
     case "$1" in
         --check) mode=check ;;
         --apply) mode=apply ;;
         --refresh-lock) refresh=yes ;;
-        --expect) shift; expect="$1" ;;
+        --expect) shift; expect="${1:-}" ;;
+        --expect-tree) shift; expected_tree="${1:-}" ;;
         -h|--help)
-            echo "Usage: server/tools/sync-upstream.sh [--check | --apply] [--expect FULL_SHA] [--refresh-lock]"
+            echo "Usage: server/tools/sync-upstream.sh [--check | --apply] [--expect FULL_SHA] [--expect-tree TREE_SHA] [--refresh-lock]"
             exit 0 ;;
         *) fail "unknown argument $1" ;;
     esac
     shift
 done
+if [[ "$mode" == apply ]]; then
+    [[ "$expect" =~ ^[0-9a-f]{40}$ && "$expected_tree" =~ ^[0-9a-f]{40}$ ]] ||
+        fail 'apply requires the full --expect and --expect-tree hashes printed by --check'
+fi
 cd "$(dirname "$0")/../.."
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -44,14 +50,22 @@ case "$(git remote get-url upstream)" in
     *) fail 'unexpected upstream remote' ;;
 esac
 previous="$(git rev-parse --verify -q refs/remotes/upstream/main || true)"
-git fetch --no-tags --no-recurse-submodules upstream refs/heads/main:refs/remotes/upstream/main
-tip="$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}')"
+# Fetch into a disposable ref. An upstream rewind must not become the
+# accepted baseline for the next run (Git allows rewrites in refs/remotes).
+scratch="refs/xray-preview/$$"
+git show-ref --verify --quiet "$scratch" && fail 'stale fetch ref, inspect it first'
+trap 'git update-ref -d "$scratch"' EXIT
+git fetch --no-tags --no-recurse-submodules --refmap= upstream "refs/heads/main:$scratch"
+tip="$(git rev-parse --verify "$scratch^{commit}")"
 printf 'server   %s\nupstream %s\n' "$base" "$tip"
 [[ -z "$expect" || "$expect" == "$tip" ]] || fail 'upstream advanced, review the new commit first'
 if [[ -n "$previous" ]]; then
     git merge-base --is-ancestor "$previous" "$tip" || fail 'upstream history was rewritten'
 fi
 git merge-base "$base" "$tip" >/dev/null || fail 'unrelated histories'
+git update-ref refs/remotes/upstream/main "$tip" "$previous"
+git update-ref -d "$scratch" "$tip"
+trap - EXIT
 git diff --stat "$base...$tip"
 if ! git diff --quiet "$base...$tip" -- server; then
     fail 'upstream touched the server directory, reconcile its changes manually'
@@ -81,6 +95,8 @@ if ! git merge-base --is-ancestor "$tip" "$base"; then
     candidate commit -m "Merge upstream/main $tip into server"
 fi
 head="$(candidate rev-parse HEAD)"
+tree_hash="$(candidate rev-parse 'HEAD^{tree}')"
+[[ -z "$expected_tree" || "$expected_tree" == "$tree_hash" ]] || fail 'previewed tree changed, run --check again'
 git merge-base --is-ancestor "$base" "$head" || fail 'candidate discarded server history'
 git merge-base --is-ancestor "$tip" "$head" || fail 'candidate discarded upstream history'
 if [[ -n "${XRAY_VERIFY_WRAPPER:-}" ]]; then
@@ -94,10 +110,10 @@ fi
 clean_server
 [[ "$(git rev-parse refs/remotes/upstream/main)" == "$tip" ]] || fail 'upstream ref changed during verification'
 if [[ "$mode" == apply ]]; then
-    git merge --ff-only "$head"
+    git merge --ff-only --no-overwrite-ignore "$head"
     printf 'Verified server at %s. Previous commit %s. No push performed.\n' "$head" "$base"
 else
-    printf 'Verified preview. To apply, run server/tools/sync-upstream.sh --apply --expect %s' "$tip"
+    printf 'Verified preview. To apply, run server/tools/sync-upstream.sh --apply --expect %s --expect-tree %s' "$tip" "$tree_hash"
     if [[ "$refresh" == yes ]]; then printf ' --refresh-lock'; fi
     printf '\n'
 fi

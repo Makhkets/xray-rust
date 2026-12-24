@@ -19,6 +19,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 pub struct Session<'a> {
+    pub hooks: Option<&'a crate::webhook::Hooks>,
     pub engine: &'a Engine,
     pub meters: &'a Meters,
     pub user: &'a User,
@@ -71,6 +72,9 @@ impl Session<'_> {
             ..Default::default()
         };
         let mut route = self.engine.select(&ctx, target, sniff).await?;
+        if let Some(hooks) = self.hooks {
+            hooks.notify(self, target, sniff, &route)
+        }
         if route.kind == OutboundNodeKind::Blackhole {
             bail!("blocked by routing policy")
         }

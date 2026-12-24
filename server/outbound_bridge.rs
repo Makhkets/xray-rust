@@ -98,3 +98,98 @@ impl DatagramSession {
         }
     }
 }
+
+use super::{OutboundNodeId, OutboundRouter, RoutingPolicyState};
+use std::sync::{Arc, RwLock};
+use xray_config::RouteContext;
+
+// Keep the mapping to the original rule IDs in the same immutable snapshot
+// as its compiled rules. A DNS await can overlap a management update.
+struct Snapshot {
+    policy: Arc<RoutingPolicyState>,
+    ids: Vec<usize>,
+}
+pub(crate) struct RuleTable {
+    snapshot: RwLock<Arc<Snapshot>>,
+    notifications: bool,
+}
+
+impl RuleTable {
+    pub(crate) fn new(router: &OutboundRouter, notifications: bool) -> Self {
+        let policy = router.routing_policy_state();
+        let ids = (0..policy.routing.rules.len()).collect();
+        Self {
+            snapshot: RwLock::new(Arc::new(Snapshot { policy, ids })),
+            notifications,
+        }
+    }
+    pub(crate) fn ids(&self) -> Vec<usize> {
+        self.snapshot.read().expect("rule table").ids.clone()
+    }
+    pub(crate) fn remove(&self, router: &OutboundRouter, original: usize) -> Result<(), CoreError> {
+        let mut current = self.snapshot.write().expect("rule table");
+        let Some(position) = current.ids.iter().position(|id| *id == original) else {
+            return Err(CoreError::NoSupportedOutbound);
+        };
+        let mut routing = current.policy.routing.clone();
+        let mut ids = current.ids.clone();
+        routing.rules.remove(position);
+        ids.remove(position);
+        router.replace_routing_policy(routing)?;
+        *current = Arc::new(Snapshot {
+            policy: router.routing_policy_state(),
+            ids,
+        });
+        Ok(())
+    }
+    pub(crate) async fn select(
+        &self,
+        router: &OutboundRouter,
+        ctx: &RouteContext<'_>,
+        routed: &Target,
+        dial: &Target,
+        resolver: &dyn DnsResolver,
+    ) -> Result<(OutboundNodeId, Option<usize>), CoreError> {
+        if !self.notifications {
+            return Ok((
+                router
+                    .select_session_node_with_resolver(ctx, routed, dial, resolver)
+                    .await?,
+                None,
+            ));
+        }
+        let snapshot = self.snapshot.read().expect("rule table").clone();
+        let rules = &snapshot.policy.routing;
+        // The resolver returns a reference into this snapshot. Compare identity,
+        // not outbound tags, because several rules can share one outbound.
+        let hit = super::select_routed_target_with_resolver(
+            rules,
+            ctx,
+            routed,
+            super::target_ip(dial),
+            resolver,
+        )
+        .await?;
+        let (node, index) = match hit {
+            Some(found) => {
+                let index = rules
+                    .rules
+                    .iter()
+                    .position(|r| std::ptr::eq(&r.target, found))
+                    .and_then(|i| snapshot.ids.get(i).copied());
+                (router.node_for_target(found)?, index)
+            }
+            None => (router.select_default_configured_node()?, None),
+        };
+        let leaf = router.follow_loopbacks(
+            &snapshot.policy,
+            node,
+            ctx,
+            super::target_domain(routed).or(super::target_domain(dial)),
+            super::target_ip(dial),
+            Some(super::target_network(dial)),
+            Some(dial.port),
+        )?;
+        Ok((leaf, index))
+    }
+}

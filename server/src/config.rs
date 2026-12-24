@@ -122,6 +122,7 @@ pub struct Inbound {
 }
 
 pub struct Profile {
+    pub hooks: crate::webhook::Plan,
     pub policy: crate::registry::Policy,
     pub inbounds: Vec<Inbound>,
     pub api: Option<crate::api::Services>,
@@ -181,11 +182,23 @@ fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
 }
 
 pub fn parse(input: &str, dirs: &[PathBuf], test_loopback: bool) -> Result<Profile> {
+    parse_source(input, dirs, test_loopback, "")
+}
+pub fn parse_source(
+    input: &str,
+    dirs: &[PathBuf],
+    test_loopback: bool,
+    source: &str,
+) -> Result<Profile> {
+    let mut hooks = crate::webhook::Plan::default();
     let mut root: Value = serde_json::from_str(&xray_config::strip_json_comments(input))
         .map_err(|e| anyhow::anyhow!("invalid JSON at {}:{}", e.line(), e.column()))?;
     let obj = root
         .as_object_mut()
         .context("expected configuration object")?;
+    // Remnanode has already staged the executable and geodata assets.
+    // The core must never initiate downloads from these URLs.
+    obj.remove("geodata");
     let inbound_list = obj.remove("inbounds").context("missing inbounds")?;
     let mut inbounds = Vec::new();
     let mut tags = HashSet::new();
@@ -310,6 +323,9 @@ pub fn parse(input: &str, dirs: &[PathBuf], test_loopback: bool) -> Result<Profi
             });
         }
         for r in list {
+            if let Some(hook) = r.as_object_mut().and_then(|o| o.remove("webhook")) {
+                hooks.register(source, rules.len(), hook)?;
+            }
             let target = r["outboundTag"]
                 .as_str()
                 .or_else(|| r["balancerTag"].as_str())
@@ -347,6 +363,10 @@ pub fn parse(input: &str, dirs: &[PathBuf], test_loopback: bool) -> Result<Profi
         })?;
     let mut core = parsed.config;
     ensure!(
+        rules.len() == core.routing.rules.len(),
+        "routing rule count changed during translation"
+    );
+    ensure!(
         inbounds.len() == core.inbounds.len(),
         "invalid inbound translation"
     );
@@ -355,6 +375,7 @@ pub fn parse(input: &str, dirs: &[PathBuf], test_loopback: bool) -> Result<Profi
     }
     ensure!(!core.outbounds.is_empty(), "missing outbounds");
     Ok(Profile {
+        hooks,
         inbounds,
         api,
         rules,

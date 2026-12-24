@@ -27,6 +27,7 @@ struct Listener {
 }
 
 pub struct Server {
+    hooks: crate::webhook::Plan,
     core: Core,
     listeners: Vec<Arc<Listener>>,
     api: Option<Services>,
@@ -37,6 +38,7 @@ pub struct Server {
 
 type Peers = Mutex<HashMap<(SocketAddr, SocketAddr), SocketAddr>>;
 struct State {
+    hooks: Option<Arc<crate::webhook::Hooks>>,
     engine: Arc<Engine>,
     meters: Arc<Meters>,
     udp_slots: Arc<Semaphore>,
@@ -152,6 +154,7 @@ impl Listener {
                 command,
             } => {
                 let session = Session {
+                    hooks: state.hooks.as_deref(),
                     engine: &state.engine,
                     meters: &state.meters,
                     user: &user,
@@ -262,6 +265,7 @@ impl Server {
             core,
             listeners,
             api: profile.api,
+            hooks: profile.hooks,
             rules: profile.rules,
             meters: Arc::new(Meters::new(profile.policy)),
             test_loopback,
@@ -289,11 +293,12 @@ impl Server {
             .transpose()?;
         let engine = Arc::new(
             self.core
-                .start_for_server()
+                .start_for_server(self.hooks.enabled())
                 .await
                 .map_err(|_| anyhow!("start upstream runtime"))?,
         );
         let state = Arc::new(State {
+            hooks: self.hooks.spawn(stop.clone()),
             engine: engine.clone(),
             meters: self.meters.clone(),
             udp_slots: Arc::new(Semaphore::new(8192)),
@@ -308,6 +313,7 @@ impl Server {
         }
         if let Some((services, socket)) = api {
             let management = Management {
+                hooks: state.hooks.clone(),
                 engine,
                 users: Arc::new(users),
                 meters: self.meters.clone(),

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 [[ "$(uname -sm)" == "Linux x86_64" ]] || { echo "The reference is pinned to Linux amd64" >&2; exit 1; }
-for tool in git cargo rustfmt node npm python3 protoc openssl sha256sum; do
+for tool in git cargo rustfmt node npm python3 protoc openssl sha256sum timeout; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 
@@ -33,13 +33,23 @@ export NODE_PATH="$work/sdk/node_modules"
 
 # Keep the client build and its lockfile in the gate. Compiling only with
 # server-adapter could hide breakage in the default client.
-cargo test --locked -p xray-config -p xray-proxy -p xray-routing -p xray-core-rs --lib
+# gotatun produces an un-hashed rlib name in both workspaces. Reusing the
+# same target dir for different feature sets can select the wrong library.
+client_target="${CARGO_TARGET_DIR:+$CARGO_TARGET_DIR/parent}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/server/target}"
+(
+    export CARGO_TARGET_DIR="${client_target:-$PWD/target}"
+    packages=(-p xray-config -p xray-proxy -p xray-routing -p xray-core-rs --lib)
+    cargo test --locked "${packages[@]}" --no-run
+    timeout -k 30s 15m cargo test --locked "${packages[@]}" -- --test-threads=1
+)
 cargo fmt --manifest-path server/Cargo.toml -- --check
-rustfmt --check --edition 2021 server/bridge.rs server/udp_bridge.rs server/build.rs
+rustfmt --check --edition 2021 server/bridge.rs server/outbound_bridge.rs server/build.rs
 cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path server/Cargo.toml
 cargo build --locked --manifest-path server/Cargo.toml --release
 bin="${CARGO_TARGET_DIR:-server/target}/release/xray-rust-server"
 "$bin" version
-python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
+timeout -k 15s 5m python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
+timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin"
 sha256sum "$bin"

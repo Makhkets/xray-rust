@@ -1,6 +1,6 @@
 //! The fork's only access to xray-core-rs internals. Compiled inside that crate
 //! with the server-adapter feature. No proxy credentials cross this boundary.
-pub use super::outbound::server_udp_adapter::DatagramSession;
+pub use super::outbound::server_outbound_adapter::DatagramSession;
 use super::{
     outbound, sniffing, Core, CoreError, DnsResolver, OutboundNodeId, OutboundNodeKind,
     OutboundRouter, OutboundSelectionOverlay, TransportDialer,
@@ -12,6 +12,7 @@ use xray_routing::{Target, TargetAddr};
 use xray_transport::BoxedTransportStream;
 
 pub struct Engine {
+    rules: outbound::server_outbound_adapter::RuleTable,
     policy: super::policy::EffectivePolicy,
     router: Arc<OutboundRouter>,
     dns: Arc<dyn DnsResolver>,
@@ -22,7 +23,7 @@ pub struct Engine {
 impl Core {
     /// Start the original outbound pools, DNS, policy and observatory. The
     /// downstream server owns the external listeners and stops this core last.
-    pub async fn start_for_server(&mut self) -> Result<Engine, CoreError> {
+    pub async fn start_for_server(&mut self, notifications: bool) -> Result<Engine, CoreError> {
         if !self.config.inbounds.is_empty() {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
@@ -33,6 +34,10 @@ impl Core {
             .ok_or(CoreError::AlreadyStopped)?
             .probe_dns;
         Ok(Engine {
+            rules: outbound::server_outbound_adapter::RuleTable::new(
+                &self.outbound_router,
+                notifications,
+            ),
             policy: super::policy::effective_policy_for_level(&self.config, Some(0)),
             router: self.outbound_router.clone(),
             dns: dns.destination.clone(),
@@ -46,6 +51,7 @@ impl Core {
 /// logging, accounting and opening avoids a second balancer selection.
 pub struct Route {
     node: OutboundNodeId,
+    pub rule_index: Option<usize>,
     pub kind: OutboundNodeKind,
     pub tag: String,
     pub target: Target,
@@ -104,6 +110,12 @@ impl Sniff {
 }
 
 impl Engine {
+    pub fn rule_ids(&self) -> Vec<usize> {
+        self.rules.ids()
+    }
+    pub fn remove_rule(&self, index: usize) -> Result<(), CoreError> {
+        self.rules.remove(&self.router, index)
+    }
     pub fn selection(&self) -> &OutboundSelectionOverlay {
         self.router.selection()
     }
@@ -121,9 +133,9 @@ impl Engine {
             attributes: sniff.attributes.as_ref().or(ctx.attributes),
             ..*ctx
         };
-        let id = self
-            .router
-            .select_session_node_with_resolver(&context, routed, target, self.dns.as_ref())
+        let (id, rule_index) = self
+            .rules
+            .select(&self.router, &context, routed, target, self.dns.as_ref())
             .await?;
         let node = self
             .router
@@ -132,6 +144,7 @@ impl Engine {
             .ok_or(CoreError::NoSupportedOutbound)?;
         Ok(Route {
             node: id,
+            rule_index,
             kind: node.kind(),
             tag: node.tag().unwrap_or_default().into(),
             target: target.clone(),

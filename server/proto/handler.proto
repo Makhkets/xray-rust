@@ -20,7 +20,10 @@ message GetInboundUsersCountResponse {int64 count = 1;}
 message ListInboundsRequest {bool isOnlyTags = 1;}
 message Inbound {string tag = 1;}
 message ListInboundsResponse {repeated Inbound inbounds = 1;}
+message RemoveOutboundRequest { string tag = 1; }
+message RemoveOutboundResponse {}
 service HandlerService {
+  rpc RemoveOutbound(RemoveOutboundRequest) returns (RemoveOutboundResponse);
   rpc AlterInbound(AlterInboundRequest) returns (AlterInboundResponse);
   rpc GetInboundUsers(GetInboundUserRequest) returns (GetInboundUserResponse);
   rpc GetInboundUsersCount(GetInboundUserRequest) returns (GetInboundUsersCountResponse);

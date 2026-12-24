@@ -20,4 +20,5 @@ pub mod runtime;
 pub mod security;
 mod udp;
 pub mod vless;
+pub mod webhook;
 pub mod wire_io;
