@@ -1565,8 +1565,18 @@ mod platform {
                 );
             }
             let _peer = sender.join().unwrap();
-            let stats = tun.stats().await;
+            // The consumer can see the final packet between try_enqueue
+            // and accepted on the pump thread. Wait for its accounting
+            // before stopping the producer and sampling the counters.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tun.stats().await.inbound_packets < PACKETS as u64 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the pump accounts for all received packets");
             runtime.stop().await;
+            let stats = tun.stats().await;
             assert_eq!(stats.inbound_dropped_packets, 0);
             assert_eq!(stats.dropped_packets, 0);
             assert_eq!(stats.inbound_packets, PACKETS as u64);
