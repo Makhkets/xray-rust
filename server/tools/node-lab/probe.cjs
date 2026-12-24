@@ -29,7 +29,11 @@ const tag = 'TEST_TLS';
 const flow = 'xtls-rprx-vision';
 const username = '90001';
 const expectedNode = read('node-version').toString('utf8');
-const stock = execFileSync('/usr/local/bin/xray', ['version'], {encoding: 'utf8'}).split(/\s+/)[1];
+const mode = read('node-mode');
+assert.ok(['loader', 'mounted', 'restored'].includes(mode));
+const mounted = mode === 'mounted';
+const clientBin = mounted ? '/lab/reference' : '/usr/local/bin/xray';
+const stock = execFileSync(clientBin, ['version'], {encoding: 'utf8'}).split(/\s+/)[1];
 const candidate = execFileSync('/lab/candidate', ['version'], {encoding: 'utf8'}).split(/\s+/)[1];
 assert.ok(/^\d+\.\d+\.\d+$/.test(stock) && /^\d+\.\d+\.\d+$/.test(candidate));
 assert.notEqual(stock, candidate);
@@ -42,7 +46,7 @@ const jwtPart = data => Buffer.from(JSON.stringify(data)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
 const prefix = jwtPart({alg: 'RS256', typ: 'JWT'}) + '.' + jwtPart({sub: 'test', iat: now, exp: now + 240});
 const jwt = prefix + '.' + sign('RSA-SHA256', Buffer.from(prefix), read('jwt.key')).toString('base64url');
-const raw = execFileSync('/usr/local/bin/xray', ['x25519'], {encoding: 'utf8'});
+const raw = execFileSync(clientBin, ['x25519'], {encoding: 'utf8'});
 const pair = Object.fromEntries(raw.trim().split('\n').map(line => line.split(': ')));
 const shortId = 'c0dedeadbeef0001';
 
@@ -199,7 +203,7 @@ async function transfer(user, reality, legacy = false, web = null) {
             users: [{id: user, flow: web ? '' : flow, encryption: 'none'}]}]},
             streamSettings: {network: 'raw', security, [security + 'Settings']: settings, ...web?.settings}}],
     };
-    const child = spawn('/usr/local/bin/xray', ['run', '-config', 'stdin:', '-format', 'json'],
+    const child = spawn(clientBin, ['run', '-config', 'stdin:', '-format', 'json'],
                         {stdio: ['pipe', 'ignore', 'ignore']});
     child.stdin.end(JSON.stringify(client));
     let sock;
@@ -239,12 +243,13 @@ async function start(custom, dual = false, checksumMismatch = false) {
     const actual = fs.readlinkSync('/usr/local/bin/rw-core');
     const expected = '/usr/local/bin/' + (custom ? 'xray-custom' : 'xray');
     assert.equal(actual, expected);
-    if (custom) assert.equal(createHash('sha256').update(fs.readFileSync(actual)).digest('hex'), sha256);
+    if (custom || mounted) assert.equal(createHash('sha256').update(fs.readFileSync(actual)).digest('hex'), sha256);
     const health = await request('xray/healthcheck');
     assert.equal(health.isAlive, true);
     assert.equal(health.nodeVersion, expectedNode);
-    assert.equal(health.xrayVersion, custom ? candidate : stock);
-    console.log('PASS node', health.nodeVersion, custom ? 'candidate' : 'stock', 'version', health.xrayVersion);
+    assert.equal(health.xrayVersion, custom || mounted ? candidate : stock);
+    console.log('PASS node', health.nodeVersion, custom ? 'candidate' : mounted ? 'mounted' : 'stock',
+                'version', health.xrayVersion);
 }
 
 async function main() {
@@ -271,14 +276,28 @@ async function main() {
                 await delay(100);
             }
         }
-        await start(false, false, true);
-        assert.equal(downloads, 1);
-        assert.equal(fs.existsSync('/usr/local/bin/xray-custom.staged'), false);
-        assert.equal(fs.existsSync('/usr/local/bin/xray-custom'), false);
-        await transfer(id, false);
-        console.log('PASS incorrect checksum leaves bundled core and traffic intact');
-        await start(true);
-        assert.equal(downloads, 2);
+        const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n')
+            .map(row => row.split(' ')).find(cols => cols[4] === '/usr/local/bin/xray');
+        if (mounted) assert.ok(mount && mount[5].split(',').includes('ro'));
+        else assert.equal(mount, undefined);
+        if (mode === 'restored') {
+            await start(false);
+            await transfer(id, false);
+            assert.equal(downloads, 0);
+            console.log('PASS recreated without bind or core setting, stock transfer');
+            await request('xray/stop');
+            return;
+        }
+        if (!mounted) {
+            await start(false, false, true);
+            assert.equal(downloads, 1);
+            assert.equal(fs.existsSync('/usr/local/bin/xray-custom.staged'), false);
+            assert.equal(fs.existsSync('/usr/local/bin/xray-custom'), false);
+            await transfer(id, false);
+            console.log('PASS incorrect checksum leaves bundled core and traffic intact');
+        }
+        await start(!mounted);
+        assert.equal(downloads, mounted ? 0 : 2);
         await transfer(id, false);
         console.log('PASS Go client through managed TLS on 443 with geoip, balancer fallback and local SOCKS');
         const other = randomUUID();
@@ -296,8 +315,8 @@ async function main() {
         assert.equal(drop.success, true);
         await assert.rejects(transfer(other, false), /test stream closed|reset|ECONNRESET/i);
         console.log('PASS node REST add, data, usage, delete and access rejection');
-        await start(true, true);
-        assert.equal(downloads, 2);
+        await start(!mounted, true);
+        assert.equal(downloads, mounted ? 0 : 2);
         await transfer(id, true);
         await transfer(id, false, true);
         console.log('PASS forced restart and REALITY plus local legacy TLS on one public port');
@@ -307,7 +326,9 @@ async function main() {
         }
         await start(false);
         await transfer(id, false);
-        console.log('PASS restore bundled core and transfer');
+        assert.equal(downloads, mounted ? 0 : 2);
+        console.log(mounted ? 'PASS bind persisted across core restarts, no downloads' :
+                              'PASS restore bundled core and transfer');
         await request('xray/stop');
     } finally {
         web.close();

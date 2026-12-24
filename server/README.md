@@ -71,6 +71,31 @@ directory read-only at /lab in a disposable copy of that image, run /bin/sh /lab
 with an isolated network and propagate the exit status. Never mount a
 Docker socket or production files inside the node.
 
+For a one-node trial on a shared profile, also exercise the read-only
+bind and the subsequent container recreation. This test takes the pinned
+Go client from <code>XRAY_REFERENCE</code>.
+
+~~~sh
+bash server/tools/node-lab/run.sh "$bin" 3.4.6 --bind-canary
+~~~
+
+The runner starts two fresh containers. For a custom runner, read
+<code>node-mode</code> from the fixture directory. Only when its value is
+<code>mounted</code> bind the fixture's candidate read-only over
+<code>/usr/local/bin/xray</code> in that disposable container. The
+<code>restored</code> and <code>loader</code> cases require the stock image
+with no such bind. The probe checks the mount flags, file digest, node
+health and data after each restart. The bind case does not use a download.
+
+In an authorized trial, pin the current node image by digest. Verify the
+candidate file on the target before adding that single read-only file
+mount to the selected service. This requires recreating that service and
+disconnects its current sessions. Keep the existing Compose settings,
+volumes, environment, profile and inbound assignments. Do not mix this
+mode with <code>CUSTOM_CORE_URL</code> or a profile core. Roll back by
+recreating just that service from the original definition and image
+without the mount. A restart of the core alone retains the mount.
+
 The node's custom core configuration is a <code>geodata.core</code>
 object with an HTTPS <code>url</code> to the raw Linux binary and the
 lowercase hex <code>sha256</code> of that binary. Use an isolated profile

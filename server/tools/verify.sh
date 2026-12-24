@@ -56,4 +56,5 @@ timeout -k 15s 5m python3 server/tools/vision-load.py --binary "$bin" --mode rea
 for version in 3.4.6 3.4.5 3.4.4 3.4.1; do
     timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin" "$version"
 done
+timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin" 3.4.6 --bind-canary
 sha256sum "$bin"

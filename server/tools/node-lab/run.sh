@@ -6,6 +6,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 binary="$(realpath "$1")"
 [[ -x "$binary" ]] || { echo "expected path to executable server" >&2; exit 1; }
 version="${2:-3.4.6}"
+mode="${3:-loader}"
+[[ "$mode" == loader || "$mode" == --bind-canary ]] || { echo "Unsupported node lab mode" >&2; exit 1; }
 case "$version" in
     3.4.6) digest=b39d118e07e31cff2e2396f8d635aebddc10d05057938f09eb6e7a398c55ae59 ;;
     3.4.5) digest=dada5476e1f5a48cd72cc1f3e587c698e4ff9c9d2285e0d9884a68d74d967229 ;;
@@ -34,9 +36,26 @@ done
 rm ca.key ca.srl extensions server.csr client.csr
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out jwt.key 2>/dev/null
 openssl pkey -in jwt.key -pubout -out jwt.pub
-if [[ -n "${XRAY_NODE_LAB_RUNNER:-}" ]]; then
-    "$XRAY_NODE_LAB_RUNNER" "$lab"
+run_node() {
+    local -a mounts=()
+    printf '%s' "$1" > node-mode
+    if [[ "$1" == mounted ]]; then
+        mounts+=(--mount "type=bind,src=$lab/candidate,dst=/usr/local/bin/xray,readonly")
+    fi
+    if [[ -n "${XRAY_NODE_LAB_RUNNER:-}" ]]; then
+        "$XRAY_NODE_LAB_RUNNER" "$lab"
+    else
+        docker run --rm --network none --mount "type=bind,src=$lab,dst=/lab,readonly" \
+            "${mounts[@]}" --entrypoint /bin/sh "$image" /lab/entry.sh
+    fi
+}
+if [[ "$mode" == --bind-canary ]]; then
+    # Keep a separate control client even when the image's stock executable
+    # is covered by a read-only bind. No downloads or changes to the profile.
+    install -m 755 "${XRAY_REFERENCE:?set XRAY_REFERENCE to the pinned Go client}" reference
+    echo 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d  reference' | sha256sum --check -
+    run_node mounted
+    run_node restored
 else
-    docker run --rm --network none --mount "type=bind,src=$lab,dst=/lab,readonly" \
-        --entrypoint /bin/sh "$image" /lab/entry.sh
+    run_node loader
 fi
