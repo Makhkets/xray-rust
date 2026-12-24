@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import secrets
 import select
 import shutil
@@ -17,6 +18,7 @@ import socketserver
 import ssl
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import threading
 import time
@@ -1054,6 +1056,32 @@ def socks(proxy, dest):
         raise
 
 
+def nofile(binary):
+    """Run each case in a fresh child so the test runner keeps both limits."""
+    prior = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if prior[1] != resource.RLIM_INFINITY and prior[1] < 133120:
+        print("SKIP raising soft limit: inherited hard limit below 133120")
+        return
+    small = """import os, resource, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 133120))
+os.execv(sys.argv[1], [sys.argv[1], 'limits'])
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("XRAY_SERVER_")}
+    for floor, want in [(None, 1024), ("133120", 133120), ("133121", None)]:
+        trial = env.copy()
+        if floor:
+            trial["XRAY_SERVER_NOFILE_SOFT"] = floor
+        r = sp.run([sys.executable, "-IB", "-c", small, str(binary.resolve())],
+                   env=trial, capture_output=True, timeout=15)
+        if want:
+            expected = f"NOFILE 1024 {want} 133120 32768 256"
+            check(r.returncode == 0 and r.stdout.decode().strip() == expected, "soft NOFILE")
+        else:
+            check(r.returncode != 0 and b"inherited hard limit" in r.stderr, "hard NOFILE")
+    check(resource.getrlimit(resource.RLIMIT_NOFILE) == prior, "parent file limits")
+    print("PASS inherited, raised and rejected file descriptor limits", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -1062,6 +1090,7 @@ def main():
     parser.add_argument("--sdk", action="store_true", help="test the pinned Remnawave SDK")
     args = parser.parse_args()
     os.umask(0o077)
+    nofile(args.binary)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         lab = Lab(Path(tmp), args, stack)
         try:

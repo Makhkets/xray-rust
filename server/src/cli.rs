@@ -20,6 +20,12 @@ pub struct Options {
 
 pub fn arguments(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|s| s == "limits") {
+        args.next();
+        ensure!(args.next().is_none(), "limits takes no arguments");
+        crate::runtime::report_limits()?;
+        return Ok(None);
+    }
     if args.peek().is_some_and(|s| s == "platform") {
         args.next();
         ensure!(args.next().is_none(), "platform takes no arguments");
@@ -42,6 +48,7 @@ pub fn arguments(args: impl IntoIterator<Item = String>) -> Result<Option<Option
             "--help" | "-h" | "help" => {
                 println!("xray-rust-server [run] [-test] -config <FILE|stdin:> [-format json] [--geodata-dir DIR]");
                 println!("xray-rust-server platform");
+                println!("xray-rust-server limits");
                 return Ok(None);
             }
             "run" => {}

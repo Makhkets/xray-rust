@@ -8,7 +8,7 @@ use crate::security::{Accepted, Security};
 use crate::vless::{self, Command, Request};
 use crate::wire_io::Carrier;
 use anyhow::{anyhow, bail, Context, Result};
-use nix::sys::resource::{getrlimit, Resource};
+use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -67,12 +67,51 @@ struct Capacity {
     local_tls: usize,
 }
 
+pub(crate) fn report_limits() -> Result<()> {
+    let (inherited, _) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    let capacity = Capacity::read()?;
+    let (effective, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    println!(
+        "NOFILE {inherited} {effective} {hard} {} {}",
+        capacity.sessions, capacity.local_tls
+    );
+    Ok(())
+}
+
 impl Capacity {
+    // A supervisor can start with a much smaller soft limit than a running
+    // Go process. Only adjust our own limit on an explicit operator request.
+    fn nofile_floor(raw: Option<&std::ffi::OsStr>, soft: u64, hard: u64) -> Result<u64> {
+        let Some(value) = raw else {
+            return Ok(soft);
+        };
+        let floor = value
+            .to_str()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (133_120..=1_048_576).contains(n))
+            .context("invalid XRAY_SERVER_NOFILE_SOFT")?;
+        if floor > hard {
+            bail!("requested soft file limit exceeds the inherited hard limit")
+        }
+        Ok(soft.max(floor))
+    }
+
     fn read() -> Result<Self> {
         let sessions = std::env::var_os("XRAY_SERVER_MAX_SESSIONS");
         let local = std::env::var_os("XRAY_SERVER_LOCAL_TLS_SESSIONS");
-        let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE)?;
-        Self::checked(sessions.as_deref(), local.as_deref(), soft)
+        let floor = std::env::var_os("XRAY_SERVER_NOFILE_SOFT");
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+        let target = Self::nofile_floor(floor.as_deref(), soft, hard)?;
+        let capacity = Self::checked(sessions.as_deref(), local.as_deref(), target)?;
+        if target > soft {
+            setrlimit(Resource::RLIMIT_NOFILE, target, hard)
+                .context("cannot raise the server soft file limit")?;
+            if getrlimit(Resource::RLIMIT_NOFILE)? != (target, hard) {
+                bail!("unexpected file limits after adjustment")
+            }
+        }
+        Ok(capacity)
     }
 
     fn checked(
@@ -573,6 +612,30 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_nofile_floor_never_lowers_or_exceeds_inherited_limits() {
+        assert_eq!(Capacity::nofile_floor(None, 1024, 524288).unwrap(), 1024);
+        let request = Some(std::ffi::OsStr::new("524287"));
+        assert_eq!(
+            Capacity::nofile_floor(request, 1024, 524288).unwrap(),
+            524287
+        );
+        assert_eq!(
+            Capacity::nofile_floor(request, 1048576, 1048576).unwrap(),
+            1048576
+        );
+        assert!(Capacity::nofile_floor(request, 1024, 262144).is_err());
+        for value in ["", "+524288", "133119", "1048577", "524288 ", "0x100000"] {
+            assert!(Capacity::nofile_floor(Some(value.as_ref()), 1024, u64::MAX).is_err());
+        }
+        for value in ["133120", "1048576"] {
+            assert_eq!(
+                Capacity::nofile_floor(Some(value.as_ref()), 1024, 1048576).unwrap(),
+                value.parse::<u64>().unwrap()
+            );
+        }
+    }
 
     #[test]
     fn capacity_is_opt_in_bounded_and_checked_before_startup() {
