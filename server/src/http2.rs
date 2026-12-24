@@ -93,6 +93,24 @@ enum Framing {
     Multi,
 }
 impl Mode {
+    fn after_stream(
+        &self,
+        previous: Instant,
+        idle: Duration,
+        authenticated: bool,
+        now: Instant,
+    ) -> Instant {
+        // A rejected request must not buy an idle keep-alive window.
+        if !authenticated {
+            return previous;
+        }
+        let ceiling = match self {
+            Self::Grpc { .. } => 300,
+            Self::StreamOne { .. } => 120,
+        };
+        now + idle.min(Duration::from_secs(ceiling))
+    }
+
     pub fn parse(stream: &Stream) -> Result<Option<Self>> {
         let mode = match (
             stream.network.as_str(),
@@ -423,7 +441,7 @@ pub async fn serve<F, Fut>(
 ) -> Result<()>
 where
     F: Fn(WebStream, OwnedSemaphorePermit) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
 {
     let mut conn = timeout_at(
         limits.until,
@@ -446,8 +464,7 @@ where
         tokio::select! {
             _=tokio::time::sleep_until(deadline),if tasks.is_empty()=>break,
             Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
-                result?;
-                deadline=Instant::now()+limits.idle.min(Duration::from_secs(120));
+                deadline=mode.after_stream(deadline,limits.idle,result?,Instant::now());
             }
             next=conn.accept()=>{
                 let Some(next)=next else{break};
@@ -474,6 +491,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grpc_reuses_authenticated_connections_within_idle_policy() {
+        let grpc = Mode::Grpc {
+            single: "/a".into(),
+            multi: "/b".into(),
+            authority: String::new(),
+        };
+        let xhttp = Mode::StreamOne {
+            path: "/".into(),
+            host: String::new(),
+        };
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        let auth = now + secs(10);
+        assert_eq!(grpc.after_stream(auth, secs(300), false, now), auth);
+        assert_eq!(grpc.after_stream(auth, secs(32), true, now), now + secs(32));
+        assert_eq!(
+            grpc.after_stream(auth, secs(600), true, now),
+            now + secs(300)
+        );
+        assert_eq!(
+            xhttp.after_stream(auth, secs(300), true, now),
+            now + secs(120)
+        );
+    }
+
     #[test]
     fn fragmented_and_coalesced_messages_are_delimited() {
         let mut d = Decoder::default();

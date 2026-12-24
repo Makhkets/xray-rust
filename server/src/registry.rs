@@ -226,7 +226,7 @@ impl Meter {
     }
 }
 
-/// A lazy table only includes identities that actually carried traffic.
+/// A lazy table only includes authenticated sessions and their routes.
 pub struct Meters {
     pub(crate) events: crate::events::Events,
     entries: RwLock<HashMap<String, Arc<Meter>>>,
@@ -361,6 +361,14 @@ pub struct Traffic {
 }
 pub struct Outbound(Option<Arc<Meter>>);
 
+impl Outbound {
+    pub fn record(&self, downlink: bool, count: usize) {
+        if let Some(m) = &self.0 {
+            m.record(usize::from(downlink), count)
+        }
+    }
+}
+
 impl Drop for Traffic {
     fn drop(&mut self) {
         if let Some(online) = self.user.as_ref().and_then(|m| m.online.as_ref()) {
@@ -369,13 +377,30 @@ impl Drop for Traffic {
     }
 }
 impl Traffic {
-    pub fn record(&self, downlink: bool, count: usize, outbound: &Outbound) {
-        for m in [&self.user, &self.inbound, &outbound.0]
-            .into_iter()
-            .flatten()
-        {
+    /// Xray counts decoded user payload entering the dispatcher, even when
+    /// the routing decision or the subsequent dial fails. Protocol headers,
+    /// padding and unauthenticated input are never user traffic.
+    pub fn received(&self, count: usize) {
+        self.client(false, count);
+    }
+    fn client(&self, downlink: bool, count: usize) {
+        for m in [&self.user, &self.inbound].into_iter().flatten() {
             m.record(usize::from(downlink), count)
         }
+    }
+    /// The initial bytes inspected for routing may span multiple writes.
+    /// Their user counter may even have been reset between read and write.
+    pub fn written(&self, count: usize, buffered: &mut usize, outbound: &Outbound) {
+        let prior = count.min(*buffered);
+        *buffered -= prior;
+        if count > prior {
+            self.received(count - prior);
+        }
+        outbound.record(false, count);
+    }
+    pub fn record(&self, downlink: bool, count: usize, outbound: &Outbound) {
+        self.client(downlink, count);
+        outbound.record(downlink, count);
     }
 }
 
@@ -422,6 +447,37 @@ mod tests {
         assert_eq!(users.count(), 0);
         users.add(client("")).unwrap();
         assert!(!users.find(&id).unwrap().vision);
+    }
+
+    #[test]
+    fn reads_before_routing_survive_failure_and_are_never_counted_twice() {
+        let meters = Meters::new(Policy {
+            enabled: [[true; 2]; 3],
+            online: false,
+        });
+        let t = meters.session("A", "192.0.2.1".parse().unwrap(), "tls");
+        let out = meters.outbound("direct");
+        let read = |key: &str, reset| {
+            meters.query(&format!("{key}>>>traffic>>>uplink"), reset, true)[0].value
+        };
+        // A denied destination only contributes to the client side.
+        t.received(811);
+        assert_eq!(read("user>>>A", true), 811);
+        assert_eq!(read("inbound>>>tls", true), 811);
+        assert_eq!(read("outbound>>>direct", false), 0);
+        // New request: split reads, an intervening stats poll and short writes.
+        t.received(8);
+        t.received(5);
+        let mut pending = 13;
+        t.written(4, &mut pending, &out);
+        assert_eq!(read("user>>>A", true), 13);
+        assert_eq!(read("outbound>>>direct", false), 4);
+        t.written(7, &mut pending, &out);
+        t.written(9, &mut pending, &out);
+        assert_eq!(pending, 0);
+        assert_eq!(read("user>>>A", false), 7);
+        assert_eq!(read("inbound>>>tls", false), 20);
+        assert_eq!(read("outbound>>>direct", false), 20);
     }
 
     #[test]

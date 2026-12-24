@@ -183,6 +183,7 @@ impl Session<'_> {
                 result=reader.read(&mut stream,native.as_ref())=>{
                     match result?{
                         Input::Packet(id,target,payload)=>{
+                            self.traffic.received(payload.len());
                             let key=(id,target);
                             if !legs.contains_key(&key){
                                 legs.retain(|_,leg|leg.last_used.elapsed()<Duration::from_secs(60) && !leg.reader.is_finished());
@@ -192,7 +193,7 @@ impl Session<'_> {
                             }
                             let leg=legs.get_mut(&key).context("missing UDP session")?;
                             timeout(deadline,leg.socket.send(&payload)).await??;
-                            self.traffic.record(false,payload.len(),&leg.counter);
+                            leg.counter.record(false,payload.len());
                             last_packet=Instant::now();
                             leg.last_used=last_packet;
                         }

@@ -107,6 +107,7 @@ impl Session<'_> {
                 let mut buf = [0; 4096];
                 loop {
                     let n = client.read(&mut buf).await?;
+                    self.traffic.received(n);
                     initial.extend_from_slice(&buf[..n]);
                     let complete = n == 0 || initial.len() >= 32768;
                     if let Some(s) = Sniff::tcp(config, &target, &initial, complete) {
@@ -131,6 +132,7 @@ impl Session<'_> {
             self.meters.events.hit(Event::TcpOpen);
             let mut stream = Counted {
                 io,
+                buffered: initial.len(),
                 traffic: &self.traffic,
                 outbound: self.meters.outbound(&route.tag),
             };
@@ -149,10 +151,11 @@ impl Session<'_> {
     }
 }
 
-/// Count successful application writes and reads. Management polls while
-/// streams are still open, so accounting at shutdown is insufficient.
+/// Count destination I/O while streams are open. Bytes already accepted
+/// during sniffing contribute only to the outbound on successful writes.
 struct Counted<'a, T> {
     io: T,
+    buffered: usize,
     traffic: &'a Traffic,
     outbound: Outbound,
 }
@@ -178,7 +181,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<'_, T> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let n = ready!(Pin::new(&mut this.io).poll_write(cx, bytes))?;
-        this.traffic.record(false, n, &this.outbound);
+        this.traffic.written(n, &mut this.buffered, &this.outbound);
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

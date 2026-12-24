@@ -19,6 +19,13 @@ multi-record ClientHello messages and adds host-side capacity settings.
 Version 0.1.3 adds an opt-in [mixed profile](#mixed-profile) mode.
 Version 0.1.4 checks file limits and accepts the managed blocker in mixed mode.
 Version 0.1.5 adds an opt-in handshake limit and [local counters](#aggregate-diagnostics).
+Version 0.1.6 counts authenticated TCP payload read during sniffing and decoded
+UDP payload at ingress, including requests denied later by routing. Outbound
+upload counts successful writes. A stats reset between sniffing and forwarding
+will not charge the same bytes twice. User counters exclude transport and
+protocol overhead. Input read sizes can differ from Go Xray on failed requests.
+Authenticated gRPC connections may remain idle for the configured connection
+timeout, capped at five minutes. Rejected requests do not extend the deadline.
 
 ## Build and test
 
@@ -430,7 +437,7 @@ Rust binary. This mode requires the managed Handler and Stats services.
 Supported additions are one Shadowsocks 2022 listener using
 <code>2022-blake3-aes-256-gcm</code> and a nonempty multi-user list,
 and one Hysteria 2 listener with TLS. Routing is static in mixed mode.
-Each process maintains its own balancer and probes. Version 0.1.5 accepts
+Each process maintains its own balancer and probes. Version 0.1.6 accepts
 the single managed BitTorrent blocking notification bound to the local
 socket and token used to fetch the profile. Both processes keep the rule.
 The API forwards removal of the blocker outbound to the helper. Other

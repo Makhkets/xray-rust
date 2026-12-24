@@ -558,6 +558,42 @@ class Lab:
                 check(exact(sock, n + 2) == packet, "native UDP response mismatch")
         print("PASS fragmented VLESS header and native UDP framing", flush=True)
 
+    def accounting(self):
+        """Only authenticated, decoded payload contributes to the user total."""
+        def traffic():
+            raw = sp.check_output([self.xray, "api", "statsquery", "--server=unix-abstract:" + self.api,
+                                   "-pattern=>>>traffic>>>", "--timeout=5"], timeout=8)
+            stats = {v["name"]: int(v.get("value", 0)) for v in json.loads(raw).get("stat", [])}
+            return [stats.get(prefix + ">>>traffic>>>" + direction, 0)
+                    for prefix in ("user>>>plain", "outbound>>>DIRECT")
+                    for direction in ("uplink", "downlink")]
+
+        original = self.cfg
+        self.cfg = self.profile()
+        try:
+            denied = available()
+            self.cfg["routing"]["rules"].insert(1, dict(type="field", network="tcp,udp",
+                                                        port=str(denied), outboundTag="BLOCK"))
+            with self.run():
+                for cmd, port in ((1, denied), (2, denied), (1, self.echo), (2, self.udp)):
+                    before = traffic()
+                    body = b"S" * 811
+                    payload = body if cmd == 1 else struct.pack("!H", len(body)) + body
+                    header = (b"\0" + uuid.UUID(self.plain_uuid).bytes + bytes([0, cmd]) + struct.pack("!H", port)
+                              + b"\x01" + socket.inet_aton(LOCAL))
+                    with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as sock:
+                        sock.sendall(header + payload)
+                        check(exact(sock, 2) == b"\0\0", "authenticated accounting request")
+                        if port == denied:
+                            check(not sock.recv(1), "routing denial")
+                        else:
+                            check(exact(sock, len(payload)) == payload, "echo payload")
+                    expected = [len(body), 0, 0, 0] if port == denied else [len(body)] * 4
+                    check([n - b for n, b in zip(traffic(), before)] == expected, "traffic boundary")
+        finally:
+            self.cfg = original
+        print("PASS TCP and UDP accounting before routing, no duplicate upload", flush=True)
+
     def simulate_block(self):
         with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as sock:
             header = (b"\0" + uuid.UUID(self.plain_uuid).bytes + b"\0\x01" + struct.pack("!H", self.echo)
@@ -1125,6 +1161,7 @@ def main():
                 if args.sdk:
                     lab.sdk("events")
                     print("PASS read-only aggregate service counters outside user accounting", flush=True)
+            lab.accounting()
             lab.legacy_ip()
             lab.managed()
             lab.renew()

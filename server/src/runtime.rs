@@ -28,15 +28,15 @@ struct Endpoints {
     local: SocketAddr,
     peer: SocketAddr,
 }
-enum Channel {
+enum Channel<'a> {
     Raw(Carrier),
-    Http(Box<dyn Stream>),
+    Http(Box<dyn Stream>, Option<&'a mut bool>),
 }
-impl Channel {
+impl Channel<'_> {
     fn stream(&mut self) -> &mut dyn Stream {
         match self {
             Self::Raw(raw) => raw,
-            Self::Http(web) => web.as_mut(),
+            Self::Http(web, _) => web.as_mut(),
         }
     }
 }
@@ -294,7 +294,7 @@ impl Listener {
                 .process(
                     &state,
                     endpoints,
-                    Channel::Http(Box::new(conn)),
+                    Channel::Http(Box::new(conn), None),
                     permit,
                     until,
                 )
@@ -316,15 +316,17 @@ impl Listener {
                 let state = state.clone();
                 let deadline = tokio::time::Instant::now() + state.engine.handshake_timeout();
                 async move {
+                    let mut authenticated = false;
                     let _ = listener
                         .process(
                             &state,
                             endpoints,
-                            Channel::Http(Box::new(web)),
+                            Channel::Http(Box::new(web), Some(&mut authenticated)),
                             auth,
                             deadline,
                         )
                         .await;
+                    authenticated
                 }
             })
             .await;
@@ -337,7 +339,7 @@ impl Listener {
         &self,
         state: &State,
         endpoints: Endpoints,
-        mut channel: Channel,
+        mut channel: Channel<'_>,
         permit: OwnedSemaphorePermit,
         until: tokio::time::Instant,
     ) -> Result<()> {
@@ -369,6 +371,9 @@ impl Listener {
                 vision,
                 command,
             } => {
+                if let Channel::Http(_, Some(flag)) = &mut channel {
+                    **flag = true;
+                }
                 state.meters.events.hit(match self.security {
                     Security::Tls(_) => Event::TlsUser,
                     Security::Reality { .. } => Event::RealityUser,
@@ -405,7 +410,7 @@ impl Listener {
                             Box::new(VisionStream::new(stream, wire_id, DEFAULT_VISION_SEED))
                         }
                         Channel::Raw(stream) => Box::new(stream),
-                        Channel::Http(web) => web,
+                        Channel::Http(web, _) => web,
                     };
                     match command {
                         Command::Tcp(target) => session.tcp(client, target).await,
