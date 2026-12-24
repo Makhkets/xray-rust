@@ -1,0 +1,318 @@
+//! Hand over the TCP socket to Vision only on a complete outer record.
+//! A TLS endpoint may otherwise buffer part of the next, direct payload.
+use anyhow::{ensure, Result};
+use rustls::{ProtocolVersion, ServerConnection};
+use shoes_reality::RealityServerConnection;
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use xray_proxy::vless::VisionStreamIo;
+
+const HEADER: usize = 5;
+const MAX_RECORD: usize = 16 * 1024 + 2048;
+const CHUNK: usize = 16 * 1024;
+
+pub enum Record {
+    Tls(Box<ServerConnection>),
+    Reality(Box<RealityServerConnection>),
+}
+
+fn record_size(header: &[u8]) -> io::Result<usize> {
+    let size = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if size > MAX_RECORD || header[1] != 3 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(size + HEADER)
+}
+
+pub async fn read_first(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; HEADER];
+    socket.read_exact(&mut bytes).await?;
+    if bytes[0] != 22 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    bytes.resize(record_size(&bytes)?, 0);
+    socket.read_exact(&mut bytes[HEADER..]).await?;
+    Ok(bytes)
+}
+
+impl Record {
+    fn handshaking(&self) -> bool {
+        match self {
+            Self::Tls(c) => c.is_handshaking(),
+            Self::Reality(c) => c.is_handshaking(),
+        }
+    }
+    fn feed(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let n = match self {
+                Self::Tls(c) => {
+                    let n = c.read_tls(&mut bytes)?;
+                    c.process_new_packets()
+                        .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+                    n
+                }
+                Self::Reality(c) => {
+                    let n = c.read_tls(&mut bytes)?;
+                    c.process_new_packets()?;
+                    n
+                }
+            };
+            if n == 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
+    }
+    fn plaintext(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(c) => c.reader().read(buf),
+            Self::Reality(c) => {
+                let mut reader = c.reader();
+                let data = reader.fill_buf()?;
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                reader.consume(n);
+                Ok(n)
+            }
+        }
+    }
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Tls(c) => c.wants_write(),
+            Self::Reality(c) => c.wants_write(),
+        }
+    }
+    fn encrypt(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        while self.wants_write() {
+            let n = match self {
+                Self::Tls(c) => c.write_tls(out)?,
+                Self::Reality(c) => c.write_tls(out)?,
+            };
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+    fn queue(&mut self, src: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(c) => c.writer().write(src),
+            Self::Reality(c) => c.writer().write(src),
+        }
+    }
+    fn close(&mut self) {
+        match self {
+            Self::Tls(c) => c.send_close_notify(),
+            Self::Reality(c) => c.send_close_notify(),
+        }
+    }
+}
+
+pub struct Carrier {
+    stream: TcpStream,
+    codec: Record,
+    incoming: Vec<u8>,
+    filled: usize,
+    outgoing: Vec<u8>,
+    sent: usize,
+    closed: bool,
+    direct_write: bool,
+}
+
+impl Carrier {
+    pub async fn handshake(stream: TcpStream, codec: Record) -> Result<Self> {
+        let mut this = Self {
+            stream,
+            codec,
+            incoming: vec![0; HEADER],
+            filled: 0,
+            outgoing: Vec::new(),
+            sent: 0,
+            closed: false,
+            direct_write: false,
+        };
+        this.flush().await?;
+        while this.codec.handshaking() {
+            ensure!(
+                std::future::poll_fn(|cx| this.poll_record(cx)).await?,
+                "EOF during handshake"
+            );
+            this.flush().await?;
+        }
+        Ok(this)
+    }
+    pub fn tls13(&self) -> bool {
+        match &self.codec {
+            Record::Tls(c) => c.protocol_version() == Some(ProtocolVersion::TLSv1_3),
+            Record::Reality(_) => true,
+        }
+    }
+    pub fn alpn(&self) -> &[u8] {
+        match &self.codec {
+            Record::Tls(c) => c.alpn_protocol().unwrap_or_default(),
+            Record::Reality(_) => &[],
+        }
+    }
+
+    fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        loop {
+            if self.filled < self.incoming.len() {
+                let mut buf = ReadBuf::new(&mut self.incoming[self.filled..]);
+                ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf))?;
+                if buf.filled().is_empty() {
+                    if self.filled != 0 {
+                        return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+                    }
+                    return Poll::Ready(Ok(false));
+                }
+                self.filled += buf.filled().len();
+                continue;
+            }
+            if self.incoming.len() == HEADER {
+                let n = record_size(&self.incoming)?;
+                if n > HEADER {
+                    self.incoming.resize(n, 0);
+                    continue;
+                }
+            }
+            self.codec.feed(&self.incoming)?;
+            self.filled = 0;
+            self.incoming.truncate(HEADER);
+            return Poll::Ready(Ok(true));
+        }
+    }
+
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            while self.sent < self.outgoing.len() {
+                let n =
+                    ready!(Pin::new(&mut self.stream).poll_write(cx, &self.outgoing[self.sent..]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+                }
+                self.sent += n;
+            }
+            self.outgoing.clear();
+            self.sent = 0;
+            if self.direct_write || !self.codec.wants_write() {
+                return Poll::Ready(Ok(()));
+            }
+            self.codec.encrypt(&mut self.outgoing)?;
+        }
+    }
+    fn switch_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.direct_write {
+            ready!(self.drain(cx))?;
+            self.direct_write = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Carrier {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if let Poll::Ready(result) = this.drain(cx) {
+                result?
+            }
+            match this.codec.plaintext(out.initialize_unfilled()) {
+                Ok(n) => {
+                    out.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+            if !ready!(this.poll_record(cx))? {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+impl AsyncWrite for Carrier {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed || this.direct_write {
+            return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+        }
+        ready!(this.drain(cx))?;
+        let n = this.codec.queue(&src[..src.len().min(CHUNK)])?;
+        // Once queued, acknowledge exactly these bytes even under backpressure.
+        if let Poll::Ready(result) = this.drain(cx) {
+            result?
+        }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.drain(cx))?;
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.drain(cx))?;
+        if !this.closed && !this.direct_write {
+            this.closed = true;
+            this.codec.close();
+            ready!(this.drain(cx))?;
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+}
+impl VisionStreamIo for Carrier {
+    fn poll_read_direct(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.filled != 0 {
+            return Poll::Ready(Err(ErrorKind::InvalidData.into()));
+        }
+        Pin::new(&mut this.stream).poll_read(cx, out)
+    }
+    fn poll_write_direct(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.switch_write(cx))?;
+        Pin::new(&mut this.stream).poll_write(cx, src)
+    }
+    fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.switch_write(cx))?;
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+    fn poll_shutdown_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.switch_write(cx))?;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounded_records() {
+        assert_eq!(super::record_size(&[22, 3, 1, 1, 0]).unwrap(), 261);
+        assert!(super::record_size(&[22, 3, 3, 255, 255]).is_err());
+        assert!(super::record_size(&[22, 0, 0, 0, 1]).is_err());
+    }
+}

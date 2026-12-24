@@ -1,0 +1,220 @@
+//! The fork's only access to xray-core-rs internals. Compiled inside that crate
+//! with the server-adapter feature. No proxy credentials cross this boundary.
+pub use super::outbound::server_udp_adapter::DatagramSession;
+use super::{
+    outbound, sniffing, Core, CoreError, DnsResolver, OutboundNodeId, OutboundNodeKind,
+    OutboundRouter, OutboundSelectionOverlay, TransportDialer,
+};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use xray_config::{ContentAttributes, InboundSniffingConfig, RouteContext};
+use xray_routing::{Target, TargetAddr};
+use xray_transport::BoxedTransportStream;
+
+pub struct Engine {
+    policy: super::policy::EffectivePolicy,
+    router: Arc<OutboundRouter>,
+    dns: Arc<dyn DnsResolver>,
+    bootstrap: Arc<dyn DnsResolver>,
+    dialer: Arc<TransportDialer>,
+}
+
+impl Core {
+    /// Start the original outbound pools, DNS, policy and observatory. The
+    /// downstream server owns the external listeners and stops this core last.
+    pub async fn start_for_server(&mut self) -> Result<Engine, CoreError> {
+        if !self.config.inbounds.is_empty() {
+            return Err(CoreError::UnsupportedOutboundNetwork);
+        }
+        self.start_runtime(true).await?;
+        let dns = &self
+            .runtime
+            .as_ref()
+            .ok_or(CoreError::AlreadyStopped)?
+            .probe_dns;
+        Ok(Engine {
+            policy: super::policy::effective_policy_for_level(&self.config, Some(0)),
+            router: self.outbound_router.clone(),
+            dns: dns.destination.clone(),
+            bootstrap: dns.bootstrap.clone(),
+            dialer: self.transport_dialer.clone(),
+        })
+    }
+}
+
+/// A lookup result tied to one immutable graph. Reusing the exact leaf for
+/// logging, accounting and opening avoids a second balancer selection.
+pub struct Route {
+    node: OutboundNodeId,
+    pub kind: OutboundNodeKind,
+    pub tag: String,
+    pub target: Target,
+}
+
+#[derive(Default)]
+pub struct Sniff {
+    pub protocol: Option<&'static str>,
+    pub routed: Option<Target>,
+    pub dial: Option<Target>,
+    pub attributes: Option<ContentAttributes>,
+}
+
+impl Sniff {
+    fn new(info: Option<sniffing::Sniffed>, attributes: Option<ContentAttributes>) -> Self {
+        let protocol = info.as_ref().map(|s| s.protocol.name());
+        let target = info.and_then(|s| s.target);
+        Self {
+            protocol,
+            routed: target.as_ref().map(|s| s.route_target.clone()),
+            dial: target.map(|s| s.dial_target),
+            attributes,
+        }
+    }
+
+    pub fn tcp(
+        config: &InboundSniffingConfig,
+        target: &Target,
+        buf: &[u8],
+        complete: bool,
+    ) -> Option<Self> {
+        if !config.enabled {
+            return Some(Self::default());
+        }
+        match sniffing::sniff_tcp_initial_payload(config, target, buf, complete, true) {
+            sniffing::TcpSniff::Done(s) => Some(Self::new(s.sniffed, s.attributes)),
+            sniffing::TcpSniff::NeedMore => None,
+        }
+    }
+    pub fn udp(
+        config: &InboundSniffingConfig,
+        target: &Target,
+        datagrams: &[&[u8]],
+    ) -> Option<Self> {
+        if !config.enabled {
+            return Some(Self::default());
+        }
+        let mut sniff = sniffing::UdpSniffer::new(config, target);
+        for d in datagrams {
+            if let sniffing::UdpSniffProgress::Done(info) = sniff.feed(d) {
+                return Some(Self::new(info, None));
+            }
+        }
+        None
+    }
+}
+
+impl Engine {
+    pub fn selection(&self) -> &OutboundSelectionOverlay {
+        self.router.selection()
+    }
+
+    pub async fn select(
+        &self,
+        ctx: &RouteContext<'_>,
+        original: &Target,
+        sniff: &Sniff,
+    ) -> Result<Route, CoreError> {
+        let target = sniff.dial.as_ref().unwrap_or(original);
+        let routed = sniff.routed.as_ref().unwrap_or(original);
+        let context = RouteContext {
+            protocol: sniff.protocol.or(ctx.protocol),
+            attributes: sniff.attributes.as_ref().or(ctx.attributes),
+            ..*ctx
+        };
+        let id = self
+            .router
+            .select_session_node_with_resolver(&context, routed, target, self.dns.as_ref())
+            .await?;
+        let node = self
+            .router
+            .graph()
+            .node(id)
+            .ok_or(CoreError::NoSupportedOutbound)?;
+        Ok(Route {
+            node: id,
+            kind: node.kind(),
+            tag: node.tag().unwrap_or_default().into(),
+            target: target.clone(),
+        })
+    }
+
+    pub async fn resolve(&self, route: &Route) -> Result<SocketAddr, CoreError> {
+        let target = &route.target;
+        let outbound = match self.router.factory().cached_udp_outbound(route.node)? {
+            outbound::UdpOutbound::Freedom(f) => f,
+            _ => return Err(CoreError::UnsupportedOutboundNetwork),
+        };
+        if outbound.redirect(target).is_some() {
+            return Err(CoreError::UnsupportedOutboundNetwork);
+        }
+        let strategy = if target.network == xray_routing::Network::Udp {
+            outbound.udp_domain_strategy(target)
+        } else {
+            outbound.domain_strategy()
+        };
+        let resolver = outbound::DomainStrategyResolver::new(self.dns.clone(), strategy);
+        match &target.addr {
+            TargetAddr::Ip(ip) => Ok(SocketAddr::new(*ip, target.port)),
+            TargetAddr::Domain(host) => Ok(resolver.resolve(host, target.port).await?),
+        }
+    }
+
+    pub async fn open_udp(&self, route: &Route) -> Result<DatagramSession, CoreError> {
+        let outbound = self.router.factory().cached_udp_outbound(route.node)?;
+        let result = DatagramSession::open(
+            outbound,
+            route.target.clone(),
+            self.dns.as_ref(),
+            self.bootstrap.as_ref(),
+            self.dialer.as_ref(),
+        )
+        .await;
+        if result.as_ref().is_err_and(super::health::is_dial_failure) {
+            self.router.selection().report_dial_failure(route.node);
+        }
+        result
+    }
+
+    pub async fn open_tcp(&self, route: &Route) -> Result<BoxedTransportStream, CoreError> {
+        let outbound = self.router.factory().cached_tcp_outbound(route.node)?;
+        let result = outbound::open_tcp_stream_with_resolvers_and_dialer(
+            &outbound,
+            &route.target,
+            self.dns.as_ref(),
+            self.bootstrap.as_ref(),
+            self.dialer.as_ref(),
+            None,
+        )
+        .await;
+        if result.as_ref().is_err_and(super::health::is_dial_failure) {
+            self.router.selection().report_dial_failure(route.node);
+        }
+        result
+    }
+}
+
+impl Engine {
+    pub fn handshake_timeout(&self) -> std::time::Duration {
+        self.policy.handshake
+    }
+
+    pub fn idle_timeout(&self) -> std::time::Duration {
+        self.policy.conn_idle
+    }
+
+    pub async fn relay<A, B>(&self, a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+    where
+        A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let policy = self.policy;
+        super::policy::copy_bidirectional_with_idle_timeout_and_traffic(
+            a,
+            b,
+            policy.relay_timeouts(policy),
+            policy.relay_buffer_size(),
+            &super::connection::ConnectionTraffic::default(),
+        )
+        .await
+    }
+}

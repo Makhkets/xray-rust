@@ -10,6 +10,7 @@ description = "Runtime core coordinating inbounds, routing, transports, and TUN 
 
 [features]
 fuzzing = []
+server-adapter = []
 
 [dependencies]
 aes.workspace = true

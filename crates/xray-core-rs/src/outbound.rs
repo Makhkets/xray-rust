@@ -37,6 +37,9 @@ mod mux;
 mod preconnect;
 mod routing;
 mod server_udp;
+#[cfg(feature = "server-adapter")]
+#[path = "../../../server/udp_bridge.rs"]
+pub(crate) mod server_udp_adapter;
 pub(crate) mod socket_options;
 pub(crate) mod xdrive;
 mod xhttp;

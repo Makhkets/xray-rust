@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Black-box Xray and Remnawave interop. All sockets and fixtures are local."""
+import argparse
+from contextlib import contextmanager, ExitStack
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess as sp
+import tempfile
+import threading
+import time
+import uuid
+
+LOCAL = "127.0.0.1"
+NAME = "server.example"
+VISION = "xtls-rprx-vision"
+HERE = Path(__file__).resolve().parent
+CIPHERS = ":".join([
+    "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305",
+])
+
+
+def check(value, what):
+    if not value:
+        raise AssertionError(what)
+
+
+def exact(sock, n):
+    result = bytearray()
+    while len(result) < n:
+        part = sock.recv(n - len(result))
+        if not part:
+            raise EOFError(f"short read {len(result)} of {n}")
+        result += part
+    return bytes(result)
+
+
+def connect(port):
+    return socket.create_connection((LOCAL, port), timeout=6)
+
+
+def available():
+    with socket.socket() as sock:
+        sock.bind((LOCAL, 0))
+        return sock.getsockname()[1]
+
+
+def ready(child, port):
+    for _ in range(250):
+        if child.poll() is not None:
+            raise RuntimeError(f"process exited with {child.returncode} during startup")
+        try:
+            with connect(port):
+                return
+        except ConnectionRefusedError:
+            time.sleep(.02)
+    raise TimeoutError("listener failed to start")
+
+
+@contextmanager
+def process(args, port, log, env=None):
+    with open(log, "ab") as out:
+        child = sp.Popen(args, stdout=out, stderr=sp.STDOUT, env=env)
+        try:
+            ready(child, port)
+            yield child
+            check(child.poll() is None, "process exited during test")
+        finally:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(7)
+            except sp.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+
+
+class Tcp(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    context = None
+    response = None
+
+    def handle_error(self, request, client_address):
+        import sys
+        if not isinstance(sys.exc_info()[1], (OSError, EOFError)):
+            super().handle_error(request, client_address)
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        sock = self.request
+        sock.settimeout(8)
+        if self.server.context:
+            sock = self.server.context.wrap_socket(sock, server_side=True)
+        with sock:
+            while data := sock.recv(16384):
+                if self.server.response:
+                    if data[0] == 0:
+                        return
+                    sock.sendall(self.server.response)
+                    return
+                sock.sendall(data)
+
+
+class Datagram(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        sock.sendto(data, self.client_address)
+
+
+@contextmanager
+def endpoint(context=None, response=None, udp=False):
+    factory, handler = (socketserver.UDPServer, Datagram) if udp else (Tcp, Echo)
+    with factory((LOCAL, 0), handler) as server:
+        server.response, server.context = response, context
+        worker = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
+        worker.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            worker.join(3)
+
+
+class Lab:
+    def __init__(self, path, args, stack):
+        self.path, self.args = path, args
+        self.server = str(args.binary.resolve())
+        self.xray = shutil.which(str(args.reference))
+        check(self.xray is not None, "reference executable not found")
+        version = sp.check_output([self.xray, "version"], text=True).splitlines()[0]
+        check(version.startswith("Xray 26.11.9 "), "reference version must be 26.11.9")
+        print(version, flush=True)
+        self.key, self.cert = path / "local.key", path / "local.pem"
+        sp.run(["openssl", "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:secp384r1", "-nodes", "-days", "1",
+                "-subj", "/CN=" + NAME, "-addext", "subjectAltName=DNS:" + NAME,
+                "-keyout", self.key, "-out", self.cert], stderr=sp.DEVNULL, check=True)
+        raw = sp.check_output([self.xray, "x25519"], text=True)
+        fields = dict(line.split(": ", 1) for line in raw.splitlines() if ": " in line)
+        self.secret, self.password = fields["PrivateKey"], fields["Password (PublicKey)"]
+        self.sid = secrets.token_hex(8)
+        self.uuid, self.plain_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        self.api = "xtls-api-" + secrets.token_hex(12)
+        self.ctx = ssl.create_default_context(cafile=str(self.cert))
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        tls.load_cert_chain(self.cert, self.key)
+        self.echo = stack.enter_context(endpoint())
+        self.encrypted = stack.enter_context(endpoint(tls))
+        self.udp = stack.enter_context(endpoint(udp=True))
+        self.http = stack.enter_context(endpoint(response=b"local-http1"))
+        self.h2 = stack.enter_context(endpoint(response=b"local-h2"))
+        self.tls, self.reality = available(), available()
+        check(self.tls != self.reality, "duplicate ephemeral port")
+        self.log = path / "server.log"
+        self.cfg = self.profile()
+
+    def profile(self):
+        inbound = dict(listen=LOCAL, protocol="vless",
+                       sniffing=dict(enabled=True, destOverride=["http", "tls", "quic"],
+                                     routeOnly=True, metadataOnly=False))
+        users = [dict(id=self.uuid, email="user1", level=0, flow=VISION)]
+        return dict(
+            log=dict(loglevel="warning"),
+            api=dict(tag="REMNAWAVE_API", services=["HandlerService", "StatsService", "RoutingService"]),
+            policy=dict(levels={"0": dict(statsUserOnline=True, statsUserUplink=True, statsUserDownlink=True)},
+                        system=dict(statsInboundUplink=True, statsInboundDownlink=True,
+                                    statsOutboundUplink=True, statsOutboundDownlink=True)),
+            stats={},
+            inbounds=[
+                dict(protocol="tunnel", tag="REMNAWAVE_API_INBOUND", listen="@" + self.api),
+                dict(**inbound, tag="TLS", port=self.tls,
+                     settings=dict(decryption="none",
+                                   clients=users + [dict(id=self.plain_uuid, email="plain", level=0)],
+                                   fallbacks=[dict(dest=f"{LOCAL}:{self.http}", xver=0),
+                                              dict(dest=f"{LOCAL}:{self.h2}", xver=0, alpn="h2")]),
+                     streamSettings=dict(network="tcp", security="tls",
+                                         sockopt=dict(tcpKeepAliveIdle=90, tcpKeepAliveInterval=30),
+                                         tlsSettings=dict(
+                                             certificates=[dict(certificateFile=str(self.cert), keyFile=str(self.key),
+                                                                usage="encipherment", ocspStapling=3600)],
+                                             alpn=["h2", "http/1.1"], minVersion="1.2", maxVersion="1.3",
+                                             cipherSuites=CIPHERS, rejectUnknownSni=False))),
+                dict(**inbound, tag="REALITY", port=self.reality,
+                     settings=dict(decryption="none", flow=VISION, clients=users),
+                     streamSettings=dict(network="raw", security="reality",
+                                         realitySettings=dict(show=False, xver=0, target=f"{LOCAL}:{self.tls}",
+                                                              privateKey=self.secret, shortIds=[self.sid],
+                                                              serverNames=[NAME]))),
+            ],
+            outbounds=[dict(protocol="freedom", tag="DIRECT"), dict(protocol="blackhole", tag="BLOCK")],
+            routing=dict(rules=[
+                dict(inboundTag=["REMNAWAVE_API_INBOUND"], outboundTag="REMNAWAVE_API"),
+                dict(type="field", network="tcp", port="25,465,587,2525", ruleTag="mail", outboundTag="BLOCK"),
+                dict(type="field", domain=["full:deny.example"], outboundTag="BLOCK"),
+                dict(type="field", inboundTag=["TLS", "REALITY"], outboundTag="DIRECT")]),
+        )
+
+    def save(self, data, name):
+        p = self.path / name
+        p.write_text(json.dumps(data))
+        return str(p)
+
+    @contextmanager
+    def run(self):
+        config = self.save(self.cfg, "server.json")
+        args = [self.server, "run", "-config", config, "-format", "json", "--test-loopback"]
+        sp.run([*args, "-test"], check=True, timeout=15)
+        with process(args, self.tls, self.log) as child:
+            ready(child, self.reality)
+            yield
+        check(child.returncode == 0, "server failed graceful shutdown")
+
+    @contextmanager
+    def client(self, mode, user=None, flow=VISION, sid=None):
+        port = available()
+        security = "reality" if mode == "reality" else "tls"
+        settings = dict(serverName=NAME, fingerprint="edge" if mode == "tls" else "firefox")
+        if security == "reality":
+            settings.update(password=self.password, shortId=sid or self.sid)
+        else:
+            settings.update(disableSystemRoot=True, certificates=[dict(certificateFile=str(self.cert), usage="verify")])
+        stream = dict(network="raw", security=security)
+        stream[security + "Settings"] = settings
+        target = self.tls if mode == "tls" else self.reality
+        entry = dict(id=user or self.uuid, flow=flow, encryption="none")
+        cfg = dict(log=dict(loglevel="warning"),
+                   inbounds=[dict(protocol="socks", listen=LOCAL, port=port,
+                                  settings=dict(auth="noauth", udp=True, ip=LOCAL))],
+                   outbounds=[dict(protocol="vless", streamSettings=stream,
+                                   settings=dict(vnext=[dict(address=LOCAL, port=target, users=[entry])]))])
+        config = self.save(cfg, f"client-{port}.json")
+        env = dict(os.environ)
+        with process([self.xray, "run", "-config", config], port, self.path / "client.log", env):
+            yield port
+
+    def fallback(self, port, protocol, expected):
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        ctx.set_alpn_protocols([protocol])
+        with ctx.wrap_socket(connect(port), server_hostname=NAME) as sock:
+            check(sock.selected_alpn_protocol() == protocol, "ALPN mismatch")
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: server.example\r\n\r\n")
+            check(exact(sock, len(expected)) == expected, "fallback selected wrong destination")
+
+    def exchange(self, proxy, encrypted, size):
+        dest = self.encrypted if encrypted else self.echo
+        with socks(proxy, dest) as raw:
+            sock = self.ctx.wrap_socket(raw, server_hostname=NAME) if encrypted else raw
+            with sock:
+                data = os.urandom(size)
+                for start in range(0, size, 65536):
+                    part = data[start:start + 65536]
+                    sock.sendall(part)
+                    check(exact(sock, len(part)) == part, "corrupt TCP payload")
+                if encrypted:
+                    check(sock.version() == "TLSv1.3", "inner TLS version")
+
+    def datagrams(self, proxy):
+        with connect(proxy) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(5)
+            sock.bind((LOCAL, 0))
+            relay = negotiate(control, sock.getsockname()[1], 3)
+            for size in (32, 1137, 17):
+                data = os.urandom(size)
+                header = b"\0\0\0\x01" + socket.inet_aton(LOCAL) + struct.pack("!H", self.udp)
+                sock.sendto(header + data, (LOCAL, relay))
+                result = sock.recv(65535)
+                check(result == header + data, "UDP response mismatch")
+
+    def negative(self, proxy):
+        try:
+            self.exchange(proxy, False, 256)
+        except (OSError, EOFError):
+            return
+        raise AssertionError("unauthorized exchange succeeded")
+
+    def sdk(self, op, identity=""):
+        args = dict(socket=self.api, op=op, id=identity)
+        sp.run(["node", HERE / "sdk" / "check.cjs"], input=json.dumps(args), text=True, timeout=12, check=True)
+
+    def dynamic(self):
+        self.sdk("health")
+        identity = str(uuid.uuid4())
+        self.sdk("add", identity)
+        header = (b"\0" + uuid.UUID(identity).bytes + b"\0\x01" + struct.pack("!H", self.echo)
+                  + b"\x01" + socket.inet_aton(LOCAL))
+        for port in (self.tls, self.reality):
+            raw = socket.create_connection((LOCAL, port), timeout=5, source_address=("127.0.0.2", 0))
+            with self.ctx.wrap_socket(raw, server_hostname=NAME) as sock:
+                data = os.urandom(4096)
+                sock.sendall(header + data)
+                check(exact(sock, 2) == b"\0\0", "SDK user refused")
+                check(exact(sock, len(data)) == data, "SDK transfer")
+                self.sdk("stats")
+                self.sdk("remove")
+                try:
+                    sock.sendall(b"more")
+                    check(not sock.recv(1), "revoked connection still active")
+                except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError):
+                    pass
+            if port == self.tls:
+                self.sdk("add", identity)
+        print("PASS Remnawave SDK add, list, traffic, online, reset, revoke, legacy IP and routing", flush=True)
+
+    def managed(self):
+        # The real node passes a single-use endpoint in -config, not a file.
+        name = "rwint-" + secrets.token_hex(10)
+        token = secrets.token_hex(32)
+        uri = "/internal/get-config?token=" + token
+        body = json.dumps(self.cfg).encode()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.settimeout(8)
+            server.bind("\0" + name)
+            server.listen()
+            def provide():
+                client, _ = server.accept()
+                with client:
+                    client.settimeout(4)
+                    req = client.makefile("rb").readline()
+                    check(req == f"GET {uri} HTTP/1.1\r\n".encode(), "unexpected node request")
+                    client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                   b"Connection: close\r\nContent-Length: " + str(len(body)).encode()
+                                   + b"\r\n\r\n" + body)
+            args = [self.server, "-config", "@" + name + ":" + uri, "-format", "json"]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                worker = pool.submit(provide)
+                with process(args, self.tls, self.log):
+                    worker.result(timeout=9)
+                    if self.args.sdk:
+                        self.sdk("health")
+                    self.fallback(self.reality, "http/1.1", b"local-http1")
+                    # Private egress stays forbidden even from local test clients.
+                    with self.client("tls") as proxy:
+                        self.negative(proxy)
+        check(token not in self.log.read_text(), "config token reached log")
+        print("PASS managed abstract socket, node CLI, private destination rejection", flush=True)
+
+    def suite(self):
+        for port in (self.tls, self.reality):
+            self.fallback(port, "http/1.1", b"local-http1")
+            self.fallback(port, "h2", b"local-h2")
+        print("PASS certificate, SNI, ALPN and local TLS fallback on both ports", flush=True)
+        for mode in ("tls", "legacy", "reality"):
+            with self.client(mode) as proxy:
+                self.exchange(proxy, False, 131077)
+                print("PASS", mode, "Vision TCP", flush=True)
+                self.exchange(proxy, True, 2 * 1024 * 1024 + 97)
+                print("PASS", mode, "Vision TLS 1.3 bidirectional payload", flush=True)
+                self.datagrams(proxy)
+                print("PASS", mode, "XUDP", flush=True)
+                if self.args.stress:
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        jobs = [pool.submit(self.exchange, proxy, i % 2, 65538) for i in range(self.args.stress)]
+                        for job in jobs:
+                            job.result()
+                    print("PASS", mode, self.args.stress, "concurrent transfers", flush=True)
+        with self.client("tls", self.plain_uuid, "") as proxy:
+            self.exchange(proxy, False, 30011)
+        print("PASS plain VLESS over TLS", flush=True)
+        for mode, opts in (("tls", dict(user=str(uuid.uuid4()))), ("tls", dict(flow="")),
+                           ("reality", dict(sid=secrets.token_hex(8)))):
+            with self.client(mode, **opts) as proxy:
+                self.negative(proxy)
+        print("PASS invalid account, missing flow, invalid short ID denied", flush=True)
+
+
+def negotiate(sock, dest, cmd):
+    sock.sendall(b"\x05\x01\x00")
+    check(exact(sock, 2) == b"\x05\x00", "SOCKS authentication")
+    sock.sendall(bytes([5, cmd, 0, 1]) + socket.inet_aton(LOCAL) + struct.pack("!H", dest))
+    reply = exact(sock, 4)
+    check(reply[:2] == b"\x05\x00", "SOCKS request")
+    exact(sock, {1: 4, 4: 16}[reply[3]])
+    return struct.unpack("!H", exact(sock, 2))[0]
+
+
+def socks(proxy, dest):
+    sock = connect(proxy)
+    try:
+        negotiate(sock, dest, 1)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, default=os.environ.get("XRAY_REFERENCE", "xray"))
+    parser.add_argument("--stress", type=int, default=0, help="extra transfers per transport, 12 workers")
+    parser.add_argument("--sdk", action="store_true", help="test the pinned Remnawave SDK")
+    args = parser.parse_args()
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        lab = Lab(Path(tmp), args, stack)
+        try:
+            with lab.run():
+                if args.sdk:
+                    lab.dynamic()
+                lab.suite()
+            lab.managed()
+        except BaseException:
+            for log in (lab.log, lab.path / "client.log"):
+                if log.exists():
+                    text = log.read_text(errors="replace")[-1800:]
+                    for token in [lab.secret, lab.password, lab.sid, lab.uuid, lab.plain_uuid, lab.api]:
+                        text = text.replace(token, "[redacted]")
+                    print(log.name, text)
+            raise
+
+
+if __name__ == "__main__":
+    main()

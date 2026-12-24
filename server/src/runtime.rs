@@ -1,0 +1,357 @@
+//! Prepare the complete profile before accepting any connections.
+use crate::api::{self, Management, Services};
+use crate::config::{Inbound, Profile};
+use crate::registry::{Meters, Users};
+use crate::relay::{Session, Stream};
+use crate::security::{Accepted, Security};
+use crate::vless::{self, Command, Request};
+use anyhow::{anyhow, bail, Context, Result};
+use socket2::{SockRef, TcpKeepalive};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::{timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
+use xray_core_rs::{server_adapter::Engine, Core};
+use xray_proxy::vless::{VisionStream, DEFAULT_VISION_SEED};
+
+struct Listener {
+    input: Inbound,
+    security: Security,
+    users: Arc<Users>,
+}
+
+pub struct Server {
+    core: Core,
+    listeners: Vec<Arc<Listener>>,
+    api: Option<Services>,
+    meters: Arc<Meters>,
+    rules: Vec<(String, String)>,
+    test_loopback: bool,
+}
+
+type Peers = Mutex<HashMap<(SocketAddr, SocketAddr), SocketAddr>>;
+struct State {
+    engine: Arc<Engine>,
+    meters: Arc<Meters>,
+    udp_slots: Arc<Semaphore>,
+    sessions: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    peers: Peers,
+    test_loopback: bool,
+}
+
+// A connection handed to the legacy local TLS listener would otherwise
+// appear as localhost. Populate this table *before* connecting. No PROXY
+// header is accepted from untrusted clients.
+struct Forward<'a> {
+    peers: &'a Peers,
+    pair: (SocketAddr, SocketAddr),
+}
+impl Drop for Forward<'_> {
+    fn drop(&mut self) {
+        self.peers.lock().expect("local peers").remove(&self.pair);
+    }
+}
+
+impl State {
+    async fn legacy(
+        &self,
+        mut socket: TcpStream,
+        target: SocketAddr,
+        peer: SocketAddr,
+        prefix: &[u8],
+    ) -> Result<()> {
+        let outbound = if target.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        outbound.bind(SocketAddr::new(target.ip(), 0))?;
+        let pair = (outbound.local_addr()?, target);
+        self.peers.lock().expect("local peers").insert(pair, peer);
+        let _entry = Forward {
+            peers: &self.peers,
+            pair,
+        };
+        let mut local = timeout(Duration::from_secs(3), outbound.connect(target)).await??;
+        local.set_nodelay(true)?;
+        local.write_all(prefix).await?;
+        self.engine.relay(&mut socket, &mut local).await?;
+        Ok(())
+    }
+}
+
+impl Listener {
+    async fn handle(
+        &self,
+        state: &State,
+        stream: TcpStream,
+        peer: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let until = tokio::time::Instant::now() + state.engine.handshake_timeout();
+        let local = stream.local_addr()?;
+        let peer = if peer.ip().is_loopback() {
+            state
+                .peers
+                .lock()
+                .expect("local peers")
+                .remove(&(peer, local))
+                .unwrap_or(peer)
+        } else {
+            peer
+        };
+        stream.set_nodelay(true)?;
+        let opts = &self.input.stream_settings.sockopt;
+        if opts.tcp_keep_alive_idle.is_some() || opts.tcp_keep_alive_interval.is_some() {
+            let mut keepalive = TcpKeepalive::new();
+            if let Some(t) = opts.tcp_keep_alive_idle {
+                keepalive = keepalive.with_time(Duration::from_secs(t))
+            }
+            if let Some(t) = opts.tcp_keep_alive_interval {
+                keepalive = keepalive.with_interval(Duration::from_secs(t))
+            }
+            SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
+        }
+        let mut stream = match timeout_at(until, self.security.accept(stream)).await?? {
+            Accepted::Legacy {
+                socket,
+                target,
+                prefix,
+            } => {
+                drop(permit);
+                return state.legacy(socket, target, peer, &prefix).await;
+            }
+            Accepted::Secure(stream) => stream,
+        };
+        let tls13 = stream.tls13();
+        let request = timeout_at(until, vless::read(&mut stream, &self.users, tls13)).await??;
+        drop(permit);
+        match request {
+            Request::Fallback(prefix) => {
+                let fallbacks = &self.input.settings.fallbacks;
+                let target = fallbacks
+                    .iter()
+                    .find(|f| f.alpn.as_bytes() == stream.alpn())
+                    .or_else(|| fallbacks.iter().find(|f| f.alpn.is_empty()))
+                    .context("no fallback")?;
+                let mut local =
+                    timeout(Duration::from_secs(3), TcpStream::connect(target.dest)).await??;
+                local.write_all(&prefix).await?;
+                state.engine.relay(&mut stream, &mut local).await?;
+            }
+            Request::Authenticated {
+                user,
+                vision,
+                command,
+            } => {
+                let session = Session {
+                    engine: &state.engine,
+                    meters: &state.meters,
+                    user: &user,
+                    input: &self.input,
+                    peer,
+                    local,
+                    traffic: state
+                        .meters
+                        .session(&user.email, peer.ip(), &self.input.tag),
+                    udp_slots: &state.udp_slots,
+                    test_loopback: state.test_loopback,
+                };
+                let run = async {
+                    timeout_at(until, async {
+                        stream.write_all(&[0, 0]).await?;
+                        stream.flush().await
+                    })
+                    .await??;
+                    let client: Box<dyn Stream> = if vision {
+                        Box::new(VisionStream::new(
+                            stream,
+                            user.id.into_bytes(),
+                            DEFAULT_VISION_SEED,
+                        ))
+                    } else {
+                        Box::new(stream)
+                    };
+                    match command {
+                        Command::Tcp(target) => session.tcp(client, target).await,
+                        Command::Udp(target) => session.udp(client, Some(target)).await,
+                        Command::Mux => session.udp(client, None).await,
+                    }
+                };
+                tokio::select! {biased;
+                    _=user.cancel.cancelled()=>{},
+                    result=run=>result?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn serve(
+        self: Arc<Self>,
+        socket: TcpListener,
+        state: Arc<State>,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _=stop.cancelled()=>break,
+                Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
+                    if result.is_err(){eprintln!("connection task failed")}
+                }
+                next=socket.accept()=>{
+                    let (stream,peer)=match next{
+                        Ok(v)=>v,
+                        Err(err) if err.raw_os_error().is_some_and(|code| matches!(code,23|24))=>{
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue
+                        }
+                        Err(err) if matches!(err.kind(),std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::ConnectionReset)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    };
+                    let Ok(session)=state.sessions.clone().try_acquire_owned() else{continue};
+                    let Ok(handshake)=state.handshakes.clone().try_acquire_owned() else{continue};
+                    let input=self.clone();
+                    let state=state.clone();
+                    tasks.spawn(async move{
+                        let _session=session;
+                        // Never render transport errors or user-supplied values.
+                        let _ = input.handle(&state, stream, peer, handshake).await;
+                    });
+                }
+            }
+        }
+        tasks.shutdown().await;
+        Ok(())
+    }
+}
+
+impl Server {
+    pub fn prepare(profile: Profile, test_loopback: bool) -> Result<Self> {
+        let mut listeners = Vec::new();
+        for (i, mut input) in profile.inbounds.into_iter().enumerate() {
+            let users = Arc::new(Users::new(&input.settings.flow));
+            for (j, user) in std::mem::take(&mut input.settings.clients)
+                .into_iter()
+                .enumerate()
+            {
+                users
+                    .add(user)
+                    .map_err(|why| anyhow!("inbounds[{i}].settings.clients[{j}]: {why:?}"))?;
+            }
+            let security = Security::from_stream(&input.stream_settings)
+                .with_context(|| format!("inbounds[{i}] transport"))?;
+            input.stream_settings.reality_settings = None;
+            listeners.push(Arc::new(Listener {
+                input,
+                security,
+                users,
+            }));
+        }
+        let core =
+            Core::new(profile.core).map_err(|_| anyhow!("invalid upstream core configuration"))?;
+        Ok(Self {
+            core,
+            listeners,
+            api: profile.api,
+            rules: profile.rules,
+            meters: Arc::new(Meters::new(profile.policy)),
+            test_loopback,
+        })
+    }
+
+    pub async fn run(mut self, stop: CancellationToken) -> Result<()> {
+        let started = Instant::now();
+        let mut users = BTreeMap::new();
+        let mut sockets = Vec::new();
+        for listener in &self.listeners {
+            let ib = &listener.input;
+            let addr = SocketAddr::new(ib.listen, ib.port);
+            sockets.push((
+                listener.clone(),
+                TcpListener::bind(addr)
+                    .await
+                    .context("bind VLESS listener")?,
+            ));
+            users.insert(ib.tag.clone(), listener.users.clone());
+        }
+        let api = self
+            .api
+            .map(|s| api::bind(&s.path).map(|sock| (s, sock)))
+            .transpose()?;
+        let engine = Arc::new(
+            self.core
+                .start_for_server()
+                .await
+                .map_err(|_| anyhow!("start upstream runtime"))?,
+        );
+        let state = Arc::new(State {
+            engine: engine.clone(),
+            meters: self.meters.clone(),
+            udp_slots: Arc::new(Semaphore::new(8192)),
+            sessions: Arc::new(Semaphore::new(32768)),
+            handshakes: Arc::new(Semaphore::new(1024)),
+            peers: Default::default(),
+            test_loopback: self.test_loopback,
+        });
+        let mut tasks = JoinSet::new();
+        for (listener, socket) in sockets {
+            tasks.spawn(listener.serve(socket, state.clone(), stop.clone()));
+        }
+        if let Some((services, socket)) = api {
+            let management = Management {
+                engine,
+                users: Arc::new(users),
+                meters: self.meters.clone(),
+                rules: Arc::new(self.rules),
+                started,
+            };
+            tasks.spawn(api::serve(socket, management, services, stop.clone()));
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        eprintln!("VLESS server ready");
+        let failure = loop {
+            tokio::select! {
+                _=stop.cancelled()=>break false,
+                _=tasks.join_next()=>break !stop.is_cancelled(),
+                _=interval.tick()=>{
+                    self.meters.prune();
+                    let listeners=self.listeners.clone();
+                    tokio::task::spawn_blocking(move||{
+                        for entry in listeners{
+                            if entry.security.reload(&entry.input.stream_settings).is_err(){
+                                eprintln!("TLS renewal failed, retaining the current certificate");
+                            }
+                        }
+                    }).await?;
+                }
+            }
+        };
+        stop.cancel();
+        if timeout(Duration::from_secs(3), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.shutdown().await;
+        }
+        self.core
+            .stop()
+            .await
+            .map_err(|_| anyhow!("core shutdown failed"))?;
+        if failure {
+            bail!("listener stopped unexpectedly")
+        }
+        Ok(())
+    }
+}

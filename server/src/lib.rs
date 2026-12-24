@@ -1,0 +1,23 @@
+//! Linux server adapter for the xray-rust client core.
+#![forbid(unsafe_code)]
+pub mod api;
+pub mod cli;
+pub mod config;
+pub mod registry;
+
+pub mod handler {
+    tonic::include_proto!("xray.app.proxyman.command");
+}
+pub mod stats {
+    tonic::include_proto!("xray.app.stats.command");
+}
+pub mod router {
+    tonic::include_proto!("xray.app.router.command");
+}
+
+pub mod relay;
+pub mod runtime;
+pub mod security;
+mod udp;
+pub mod vless;
+pub mod wire_io;

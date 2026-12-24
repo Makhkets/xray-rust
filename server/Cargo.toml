@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+exclude = ["vendor/shoes-reality"]
+
+[package]
+name = "xray-rust-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MPL-2.0"
+publish = false
+description = "VLESS server and node management adapter for xray-rust"
+
+[[bin]]
+name = "xray-rust-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+bytes = "1"
+futures-util = {version = "0.3", default-features = false, features = ["std"]}
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
+rustls = {version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"]}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+shoes-reality = {path = "vendor/shoes-reality"}
+socket2 = {version = "0.6", features = ["all"]}
+tokio = {version="1", features=["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "fs"]}
+tokio-stream = {version="0.1", features=["net"]}
+tokio-util = {version = "0.7", features = ["rt"]}
+tonic = {version="0.14", default-features=false, features=["router","codegen","transport"]}
+tonic-prost = "0.14"
+uuid = {version="1", features=["serde"]}
+xray-config = {path="../crates/xray-config"}
+xray-core-rs = {path="../crates/xray-core-rs", features=["server-adapter"]}
+xray-proxy = {path="../crates/xray-proxy"}
+xray-routing = {path="../crates/xray-routing"}
+xray-transport = {path="../crates/xray-transport"}
+
+[dev-dependencies]
+tempfile = "3"
+tower = {version = "0.5", features = ["util"]}
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 8

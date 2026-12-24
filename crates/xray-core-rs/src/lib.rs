@@ -23,6 +23,10 @@ use xray_transport::{
 };
 use xray_tun::{TunConfig, TunEndpoint};
 
+#[cfg(feature = "server-adapter")]
+#[path = "../../../server/bridge.rs"]
+pub mod server_adapter;
+
 mod connection;
 mod debug_log;
 mod dns;
@@ -1517,6 +1521,10 @@ impl Core {
     }
 
     pub async fn start(&mut self) -> Result<(), CoreError> {
+        self.start_runtime(false).await
+    }
+
+    async fn start_runtime(&mut self, external_inbounds: bool) -> Result<(), CoreError> {
         if self.state == CoreState::Running {
             return Err(CoreError::AlreadyRunning);
         }
@@ -1581,6 +1589,7 @@ impl Core {
             && tproxy_inbounds.is_empty()
             && forward_inbounds.is_empty()
             && bridges.is_empty()
+            && !external_inbounds
         {
             return Err(CoreError::NoSupportedInbound);
         }

@@ -1,0 +1,210 @@
+use crate::config::Inbound;
+use crate::registry::{Meters, Outbound, Traffic, User};
+use anyhow::{bail, ensure, Result};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::timeout;
+use xray_config::RouteContext;
+use xray_core_rs::{
+    server_adapter::{Engine, Route, Sniff},
+    OutboundNodeKind,
+};
+use xray_routing::{Target, TargetAddr};
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+pub struct Session<'a> {
+    pub engine: &'a Engine,
+    pub meters: &'a Meters,
+    pub user: &'a User,
+    pub input: &'a Inbound,
+    pub local: SocketAddr,
+    pub peer: SocketAddr,
+    pub traffic: Traffic,
+    pub test_loopback: bool,
+    pub udp_slots: &'a std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+// Defense in depth for direct connections, including IPs returned by DNS.
+// Also check mapped IPv4 and never grant private access to a fallback route.
+fn allowed(ip: IpAddr, test_loopback: bool) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return test_loopback;
+    }
+    match ip {
+        IpAddr::V4(v) => !matches!(
+            v.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(v) => {
+            matches!(v.segments()[0], 0x2000..=0x3fff)
+                && !matches!(
+                    v.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..]
+                )
+        }
+    }
+}
+
+impl Session<'_> {
+    pub async fn route(&self, target: &Target, sniff: &Sniff) -> Result<Route> {
+        let ctx = RouteContext {
+            inbound_tag: Some(&self.input.tag),
+            user: (!self.user.email.is_empty()).then_some(self.user.email.as_str()),
+            local: Some(self.local),
+            source: Some(self.peer),
+            ..Default::default()
+        };
+        let mut route = self.engine.select(&ctx, target, sniff).await?;
+        if route.kind == OutboundNodeKind::Blackhole {
+            bail!("blocked by routing policy")
+        }
+        if let TargetAddr::Domain(ref domain) = route.target.addr {
+            route.target.addr = crate::vless::domain(domain)?;
+        }
+        if route.kind == OutboundNodeKind::Freedom {
+            // Check and dial exactly the same address. Do not look up a
+            // domain again between access control and connect.
+            let endpoint = self.engine.resolve(&route).await?;
+            route.target.addr = TargetAddr::Ip(endpoint.ip().to_canonical());
+        }
+        if let TargetAddr::Ip(ip) = route.target.addr {
+            ensure!(allowed(ip, self.test_loopback), "nonpublic address");
+        }
+        Ok(route)
+    }
+
+    pub async fn tcp(&self, mut client: Box<dyn Stream>, target: Target) -> Result<()> {
+        let mut initial = Vec::new();
+        let config = &self.input.sniffing;
+        let sniff = if config.enabled && !config.metadata_only {
+            let read = async {
+                let mut buf = [0; 4096];
+                loop {
+                    let n = client.read(&mut buf).await?;
+                    initial.extend_from_slice(&buf[..n]);
+                    let complete = n == 0 || initial.len() >= 32768;
+                    if let Some(s) = Sniff::tcp(config, &target, &initial, complete) {
+                        return Ok::<_, io::Error>(s);
+                    }
+                    if complete {
+                        return Ok(Sniff::default());
+                    }
+                }
+            };
+            match timeout(Duration::from_millis(250), read).await {
+                Ok(res) => res?,
+                Err(_) => Sniff::tcp(config, &target, &initial, true).unwrap_or_default(),
+            }
+        } else {
+            Sniff::default()
+        };
+        let mut remote = timeout(self.engine.handshake_timeout(), async {
+            let route = self.route(&target, &sniff).await?;
+            let io = self.engine.open_tcp(&route).await?;
+            let mut stream = Counted {
+                io,
+                traffic: &self.traffic,
+                outbound: self.meters.outbound(&route.tag),
+            };
+            if !initial.is_empty() {
+                stream.write_all(&initial).await?;
+                stream.flush().await?
+            }
+            Ok::<_, anyhow::Error>(stream)
+        })
+        .await??;
+        drop(initial);
+        self.engine.relay(&mut client, &mut remote).await?;
+        Ok(())
+    }
+}
+
+/// Count successful application writes and reads. Management polls while
+/// streams are still open, so accounting at shutdown is insufficient.
+struct Counted<'a, T> {
+    io: T,
+    traffic: &'a Traffic,
+    outbound: Outbound,
+}
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<'_, T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.io).poll_read(cx, buf))?;
+        this.traffic
+            .record(true, buf.filled().len() - before, &this.outbound);
+        Poll::Ready(Ok(()))
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<'_, T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let n = ready!(Pin::new(&mut this.io).poll_write(cx, bytes))?;
+        this.traffic.record(false, n, &this.outbound);
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn address_guard() {
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::",
+            "fc00::1",
+            "ff02::1",
+            "fe80::1",
+            "10.0.0.1",
+            "0.0.0.0",
+            "172.16.0.3",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.1.1",
+            "::ffff:169.254.169.254",
+            "2002:7f00:1::",
+            "224.0.0.1",
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(!super::allowed(ip, false));
+            assert_eq!(super::allowed(ip, true), ip.to_canonical().is_loopback());
+        }
+        assert!(super::allowed(
+            "2606:4700:4700::1111".parse().unwrap(),
+            false
+        ));
+        assert!(super::allowed("1.1.1.1".parse().unwrap(), false));
+    }
+}

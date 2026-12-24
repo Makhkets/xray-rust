@@ -1,0 +1,14 @@
+[package]
+name = "shoes-reality"
+version = "0.3.2"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["alloc", "non-fips"] }
+base64 = "0.23.1"
+bytes = "1.12.1"
+rand = "0.10.3"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs","pem"] }
+subtle = "2.6.1"

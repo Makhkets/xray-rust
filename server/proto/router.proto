@@ -1,0 +1,28 @@
+// Wire-compatible subset of XTLS/Xray-core v26.11.9 app/router/command
+syntax = "proto3";
+package xray.app.router.command;
+message RoutingContext {
+ string inbound_tag = 1; int32 network = 2;
+ repeated bytes source_ips = 3; repeated bytes target_ips = 4;
+ uint32 source_port = 5; uint32 target_port = 6; string target_domain = 7;
+ string protocol = 8; string user = 9; map<string,string> attributes = 10;
+ repeated string outbound_group_tags = 11; string outbound_tag = 12;
+ repeated bytes local_ips = 13; uint32 local_port = 14; uint32 vless_route = 15;
+}
+message TestRouteRequest {RoutingContext routing_context = 1; repeated string field_selectors = 2; bool publish_result = 3;}
+message PrincipleTargetInfo {repeated string tag = 1;}
+message OverrideInfo {string target = 2;}
+message BalancerMsg {OverrideInfo override = 5; PrincipleTargetInfo principle_target = 6;}
+message GetBalancerInfoRequest {string tag = 1;}
+message GetBalancerInfoResponse {BalancerMsg balancer = 1;}
+message OverrideBalancerTargetRequest {string balancer_tag = 1;string target = 2;}
+message OverrideBalancerTargetResponse {}
+message ListRuleRequest {}
+message ListRuleItem {string tag = 1; string rule_tag = 2;}
+message ListRuleResponse {repeated ListRuleItem rules = 1;}
+service RoutingService {
+ rpc TestRoute(TestRouteRequest) returns (RoutingContext);
+ rpc GetBalancerInfo(GetBalancerInfoRequest) returns (GetBalancerInfoResponse);
+ rpc OverrideBalancerTarget(OverrideBalancerTargetRequest) returns (OverrideBalancerTargetResponse);
+ rpc ListRule(ListRuleRequest) returns (ListRuleResponse);
+}

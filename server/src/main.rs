@@ -1,0 +1,38 @@
+#![forbid(unsafe_code)]
+use anyhow::Result;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio_util::sync::CancellationToken;
+use xray_rust_server::{cli, config, runtime::Server};
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("xray-rust-server: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let Some(options) = cli::arguments(std::env::args().skip(1))? else {
+        return Ok(());
+    };
+    let raw = cli::read(&options.source).await?;
+    let profile = config::parse(&raw, &options.dirs, options.loopback)?;
+    drop(raw);
+    let server = Server::prepare(profile, options.loopback)?;
+    if options.check {
+        println!("Configuration OK.");
+        return Ok(());
+    }
+    let mut term = signal(SignalKind::terminate())?;
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+    tokio::spawn(async move {
+        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+        shutdown.cancel();
+    });
+    server.run(token).await
+}

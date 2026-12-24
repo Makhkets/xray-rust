@@ -1,0 +1,364 @@
+//! Translate only the server half. All application routing and outbound
+//! configuration is compiled by the upstream parser and graph.
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use uuid::Uuid;
+use xray_config::{CoreConfig, InboundSniffingConfig};
+
+pub const VISION: &str = "xtls-rprx-vision";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Client {
+    pub id: Uuid,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub flow: String,
+    #[serde(default)]
+    pub level: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Tls {
+    pub certificates: Vec<Certificate>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub min_version: String,
+    #[serde(default)]
+    pub max_version: String,
+    #[serde(default)]
+    pub cipher_suites: String,
+    #[serde(default, rename = "rejectUnknownSni")]
+    pub reject_unknown_sni: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Certificate {
+    pub certificate_file: PathBuf,
+    pub key_file: PathBuf,
+    #[serde(default)]
+    pub usage: String,
+    #[serde(default)]
+    pub ocsp_stapling: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Reality {
+    #[serde(alias = "dest")]
+    pub target: SocketAddr,
+    pub private_key: String,
+    pub server_names: Vec<String>,
+    pub short_ids: Vec<String>,
+    #[serde(default)]
+    pub xver: u8,
+    #[serde(default)]
+    pub show: bool,
+    #[serde(default)]
+    pub max_time_diff: u64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Keepalive {
+    pub tcp_keep_alive_idle: Option<u64>,
+    pub tcp_keep_alive_interval: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Stream {
+    pub network: String,
+    pub security: String,
+    pub tls_settings: Option<Tls>,
+    pub reality_settings: Option<Reality>,
+    #[serde(default)]
+    pub sockopt: Keepalive,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fallback {
+    #[serde(default)]
+    pub alpn: String,
+    pub dest: SocketAddr,
+    #[serde(default)]
+    pub xver: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accounts {
+    pub decryption: String,
+    #[serde(default, alias = "users")]
+    pub clients: Vec<Client>,
+    #[serde(default)]
+    pub flow: String,
+    #[serde(default)]
+    pub fallbacks: Vec<Fallback>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Inbound {
+    pub tag: String,
+    pub listen: IpAddr,
+    pub port: u16,
+    pub protocol: String,
+    pub settings: Accounts,
+    pub stream_settings: Stream,
+    #[serde(rename = "sniffing")]
+    _raw_sniffing: Option<Value>,
+    #[serde(skip)]
+    pub sniffing: InboundSniffingConfig,
+}
+
+pub struct Profile {
+    pub policy: crate::registry::Policy,
+    pub inbounds: Vec<Inbound>,
+    pub api: Option<crate::api::Services>,
+    pub rules: Vec<(String, String)>,
+    pub core: CoreConfig,
+}
+
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.contains(">>>") && !s.chars().any(char::is_control)
+}
+fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
+    ensure!(
+        input.protocol == "vless" && input.port != 0 && valid_name(&input.tag),
+        "invalid VLESS listener"
+    );
+    ensure!(
+        !test_loopback || input.listen.is_loopback(),
+        "test mode is restricted to loopback listeners"
+    );
+    let stream = &input.stream_settings;
+    ensure!(
+        matches!(stream.network.as_str(), "raw" | "tcp"),
+        "only RAW/TCP is supported"
+    );
+    let acc = &input.settings;
+    ensure!(
+        acc.decryption == "none" && matches!(acc.flow.as_str(), "" | VISION),
+        "unsupported decryption or flow"
+    );
+    match stream.security.as_str() {
+        "tls" if stream.tls_settings.is_some() && stream.reality_settings.is_none() => {}
+        "reality" if stream.reality_settings.is_some() && stream.tls_settings.is_none() => {
+            ensure!(
+                acc.fallbacks.is_empty(),
+                "use the REALITY target for legacy TLS"
+            );
+        }
+        _ => bail!("missing TLS or REALITY settings, or unsupported transport"),
+    }
+    let mut alpns = HashSet::new();
+    for f in &acc.fallbacks {
+        ensure!(
+            f.dest.ip().is_loopback() && f.dest.port() != 0 && f.xver == 0 && alpns.insert(&f.alpn),
+            "invalid or duplicate local fallback"
+        );
+    }
+    for n in [
+        stream.sockopt.tcp_keep_alive_idle,
+        stream.sockopt.tcp_keep_alive_interval,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!((1..=32767).contains(&n), "invalid TCP keepalive duration");
+    }
+    Ok(())
+}
+
+pub fn parse(input: &str, dirs: &[PathBuf], test_loopback: bool) -> Result<Profile> {
+    let mut root: Value = serde_json::from_str(&xray_config::strip_json_comments(input))
+        .map_err(|e| anyhow::anyhow!("invalid JSON at {}:{}", e.line(), e.column()))?;
+    let obj = root
+        .as_object_mut()
+        .context("expected configuration object")?;
+    let inbound_list = obj.remove("inbounds").context("missing inbounds")?;
+    let mut inbounds = Vec::new();
+    let mut tags = HashSet::new();
+    let mut binds = HashSet::new();
+    let mut api = None;
+    let mut service_tag = None;
+    let mut dummy = Vec::new();
+    for (i, cfg) in inbound_list
+        .as_array()
+        .context("inbounds must be an array")?
+        .iter()
+        .enumerate()
+    {
+        if cfg["protocol"] == "tunnel" && cfg["tag"] == "REMNAWAVE_API_INBOUND" {
+            let path = cfg["listen"].as_str().context("missing API socket")?;
+            ensure!(
+                api.is_none()
+                    && path.starts_with('@')
+                    && path.len() > 1
+                    && path.len() <= 107
+                    && !path.contains('\0'),
+                "expected one abstract API socket"
+            );
+            api = Some(crate::api::Services {
+                path: path.to_owned(),
+                ..Default::default()
+            });
+            service_tag = Some("REMNAWAVE_API_INBOUND");
+            continue;
+        }
+        let inbound: Inbound = serde_json::from_value(cfg.clone()).map_err(|_| {
+            anyhow::anyhow!("invalid or unsupported server fields in inbounds[{i}]")
+        })?;
+        verify_inbound(&inbound, test_loopback).with_context(|| format!("inbounds[{i}]"))?;
+        ensure!(
+            tags.insert(inbound.tag.clone()) && binds.insert((inbound.listen, inbound.port)),
+            "duplicate inbound tag or bind"
+        );
+        // Use the client's sniffing grammar without exposing any client-side
+        // listeners. These entries are removed before the runtime is built.
+        let mut entry =
+            json!({"tag":inbound.tag,"listen":"127.0.0.1","port":inbound.port,"protocol":"socks"});
+        if let Some(sniff) = cfg.get("sniffing") {
+            entry["sniffing"] = sniff.clone();
+        }
+        dummy.push(entry);
+        inbounds.push(inbound);
+    }
+    ensure!(!inbounds.is_empty(), "no server inbounds");
+    for ib in &inbounds {
+        let local_conflict = |addr: SocketAddr| {
+            inbounds.iter().any(|other| {
+                other.port == addr.port()
+                    && (other.listen.is_unspecified() || other.listen == addr.ip())
+            })
+        };
+        ensure!(
+            ib.settings
+                .fallbacks
+                .iter()
+                .all(|f| !local_conflict(f.dest)),
+            "recursive TLS fallback"
+        );
+        if let Some(r) = &ib.stream_settings.reality_settings {
+            ensure!(
+                r.target.ip().is_loopback() && r.target.port() != 0 && r.xver == 0 && !r.show,
+                "only private loopback REALITY target and xver=0 accepted"
+            );
+            ensure!(
+                inbounds
+                    .iter()
+                    .any(|candidate| candidate.listen.is_loopback()
+                        && candidate.listen == r.target.ip()
+                        && candidate.port == r.target.port()
+                        && candidate.stream_settings.security == "tls"),
+                "REALITY target must be an explicit loopback TLS inbound"
+            );
+        }
+    }
+    obj.insert("inbounds".into(), Value::Array(dummy));
+    if let Some(a) = obj.remove("api") {
+        ensure!(
+            api.is_some() && a["tag"] == "REMNAWAVE_API" && a.get("listen").is_none(),
+            "unsupported API listener"
+        );
+        let services = a["services"].as_array().context("missing api.services")?;
+        ensure!(
+            services.iter().all(|s| matches!(
+                s.as_str(),
+                Some("StatsService" | "HandlerService" | "RoutingService")
+            )),
+            "unsupported API service"
+        );
+        let cfg = api.as_mut().context("missing API socket")?;
+        cfg.handler = services.contains(&json!("HandlerService"));
+        cfg.stats = services.contains(&json!("StatsService"));
+        cfg.routing = services.contains(&json!("RoutingService"));
+        ensure!(
+            cfg.handler || cfg.stats || cfg.routing,
+            "empty API service list"
+        );
+    } else {
+        ensure!(api.is_none(), "missing API definition");
+    }
+    let policy = crate::registry::Policy::from_json(&root);
+    if let Some(levels) = root
+        .pointer_mut("/policy/levels")
+        .and_then(Value::as_object_mut)
+    {
+        for level in levels.values_mut().filter_map(Value::as_object_mut) {
+            level.remove("statsUserOnline");
+        }
+    }
+    let mut rules = Vec::new();
+    if let Some(list) = root
+        .pointer_mut("/routing/rules")
+        .and_then(Value::as_array_mut)
+    {
+        if let Some(tag) = service_tag {
+            list.retain(|r| {
+                !(r["outboundTag"] == "REMNAWAVE_API" && r["inboundTag"] == json!([tag]))
+            });
+        }
+        for r in list {
+            let target = r["outboundTag"]
+                .as_str()
+                .or_else(|| r["balancerTag"].as_str())
+                .context("invalid route target")?;
+            rules.push((
+                target.to_owned(),
+                r["ruleTag"].as_str().unwrap_or("").to_owned(),
+            ));
+        }
+    }
+    // Preserve remote credentials in the upstream model only. Error messages
+    // are not forwarded, since parser diagnostics may include dynamic values.
+    let parsed =
+        xray_config::parse_xray_json_with_geodata_dirs(&root.to_string(), dirs).map_err(|e| {
+            let paths: Vec<_> = e
+                .diagnostics
+                .iter()
+                .take(6)
+                .filter_map(|d| d.path.as_deref())
+                .map(|p| {
+                    if p.len() <= 120
+                        && p.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "$.[]_".contains(c))
+                    {
+                        p
+                    } else {
+                        "<field>"
+                    }
+                })
+                .collect();
+            anyhow::anyhow!(
+                "upstream parser rejected configuration at {}",
+                paths.join(", ")
+            )
+        })?;
+    let mut core = parsed.config;
+    ensure!(
+        inbounds.len() == core.inbounds.len(),
+        "invalid inbound translation"
+    );
+    for (ib, entry) in inbounds.iter_mut().zip(core.inbounds.drain(..)) {
+        ib.sniffing = entry.sniffing.unwrap_or_default();
+    }
+    ensure!(!core.outbounds.is_empty(), "missing outbounds");
+    Ok(Profile {
+        inbounds,
+        api,
+        rules,
+        core,
+        policy,
+    })
+}

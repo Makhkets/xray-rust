@@ -2328,3 +2328,12 @@ revisions, and links to durable tests/results in the same PR. Update
 [config-compatibility.md](config-compatibility.md) and the generated parser
 contract whenever supported fields change. A green workflow alone does not
 close an untested compatibility item.
+
+## Downstream server adapter
+
+The downstream [server package](../server/README.md) has a separate
+configuration entry point, runtime and lockfile. Its interop tests use a
+Go Xray-core v26.11.9 client and the remnanode SDK. They cover RAW VLESS
+with TLS and REALITY, Vision, UDP, dynamic users and selected management
+methods. See that package for unsupported transports and deployment limits.
+The shared client configuration contract remains unchanged.
