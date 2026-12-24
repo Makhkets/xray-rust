@@ -22,8 +22,8 @@ import sys
 import tempfile
 import time
 
-TAG = "server-v0.1.5-rc.1"
-SHA = "5394afe7a41994ebee9fa5df5cc291daba71579d91a44ca4dde7e583c366cd98"
+TAG = "server-v0.1.6-rc.1"
+SHA = "8a97cf002f7c23e375968240ccddb6bf36f230f8746db189078b8dbda25223b6"
 URL = f"https://github.com/Makhkets/xray-rust/releases/download/{TAG}/xray-rust-server-linux-amd64"
 PROJECT = Path("/opt/remnanode")
 STORE = Path("/opt/xray-rust")
