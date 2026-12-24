@@ -89,6 +89,8 @@ pub struct Stream {
     pub security: String,
     pub tls_settings: Option<Tls>,
     pub reality_settings: Option<Reality>,
+    pub grpc_settings: Option<crate::http2::Grpc>,
+    pub xhttp_settings: Option<crate::http2::Xhttp>,
     #[serde(default)]
     pub sockopt: Keepalive,
 }
@@ -153,11 +155,16 @@ fn verify_inbound(input: &Inbound, test_loopback: bool) -> Result<()> {
         "test mode is restricted to loopback listeners"
     );
     let stream = &input.stream_settings;
-    ensure!(
-        matches!(stream.network.as_str(), "raw" | "tcp"),
-        "only RAW/TCP is supported"
-    );
+    let web = crate::http2::Mode::parse(stream)?;
     let acc = &input.settings;
+    if web.is_some() {
+        ensure!(
+            acc.fallbacks.is_empty()
+                && acc.flow.is_empty()
+                && acc.clients.iter().all(|c| c.flow.is_empty()),
+            "HTTP/2 requires plain VLESS without per-account Vision or HTTP fallbacks"
+        );
+    }
     ensure!(
         acc.decryption == "none" && matches!(acc.flow.as_str(), "" | VISION),
         "unsupported decryption or flow"
@@ -283,7 +290,8 @@ pub fn parse_source(
                     .any(|candidate| candidate.listen.is_loopback()
                         && candidate.listen == r.target.ip()
                         && candidate.port == r.target.port()
-                        && candidate.stream_settings.security == "tls"),
+                        && candidate.stream_settings.security == "tls"
+                        && matches!(candidate.stream_settings.network.as_str(), "raw" | "tcp")),
                 "REALITY target must be an explicit loopback TLS inbound"
             );
         }

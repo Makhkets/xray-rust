@@ -20,6 +20,8 @@ anyhow = "1"
 arc-swap = "1"
 bytes = "1"
 futures-util = {version = "0.3", default-features = false, features = ["std"]}
+h2 = "0.4"
+http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

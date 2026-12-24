@@ -15,6 +15,7 @@ pub mod router {
     tonic::include_proto!("xray.app.router.command");
 }
 
+mod http2;
 pub mod relay;
 mod route_ids;
 pub mod runtime;

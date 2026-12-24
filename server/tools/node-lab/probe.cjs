@@ -28,6 +28,11 @@ const id = randomUUID();
 const tag = 'TEST_TLS';
 const flow = 'xtls-rprx-vision';
 const username = '90001';
+const expectedNode = read('node-version').toString('utf8');
+const stock = execFileSync('/usr/local/bin/xray', ['version'], {encoding: 'utf8'}).split(/\s+/)[1];
+const candidate = execFileSync('/lab/candidate', ['version'], {encoding: 'utf8'}).split(/\s+/)[1];
+assert.ok(/^\d+\.\d+\.\d+$/.test(stock) && /^\d+\.\d+\.\d+$/.test(candidate));
+assert.notEqual(stock, candidate);
 const ca = read('ca.pem');
 const cert = read('server.pem');
 const key = read('server.key');
@@ -68,11 +73,16 @@ function request(path, data) {
     });
 }
 
+const webTransports = {
+    grpc: {port: 24435, settings: {network: 'grpc', grpcSettings: {serviceName: 'example'}}},
+    xhttp: {port: 24436, settings: {network: 'xhttp', xhttpSettings: {path: '/unit', mode: 'auto'}}},
+};
+
 function startParams(custom, dual) {
     const inbound = {listen: local, protocol: 'vless',
         sniffing: {enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true, metadataOnly: false},
         settings: {
-        decryption: 'none', clients: [{id, email: username, flow, level: 0}],
+        decryption: 'none', flow, clients: [{id, email: username}],
     }};
     const inbounds = [
         {...inbound, tag, port: dual ? tlsPort : realityPort,
@@ -92,6 +102,15 @@ function startParams(custom, dual) {
             }}},
     ];
     if (!dual) inbounds.pop();
+    else {
+        for (const [transport, {port, settings}] of Object.entries(webTransports)) {
+            inbounds.push({
+                ...inbound, tag: transport.toUpperCase(), port,
+                settings: {decryption: 'none', flow: '', clients: [{id, email: username}]},
+                streamSettings: {...inbounds[1].streamSettings, ...settings},
+            });
+        }
+    }
     const authenticated = suffix => ({
         tag: 'SOCKS_' + suffix, protocol: 'socks',
         settings: {servers: [{address: local, port: 22081, users: [{user: 'test', pass: randomUUID()}]}]},
@@ -167,9 +186,9 @@ async function echo(sock) {
     sock.end(data);
 }
 
-async function transfer(user, reality, legacy = false) {
+async function transfer(user, reality, legacy = false, web = null) {
     const security = reality ? 'reality' : 'tls';
-    const port = realityPort;
+    const port = web?.port || realityPort;
     const settings = {serverName: 'server.example', fingerprint: reality || legacy ? 'firefox' : 'edge'};
     if (reality) Object.assign(settings, {password: pair['Password (PublicKey)'], shortId});
     else Object.assign(settings, {disableSystemRoot: true, certificates: [{certificateFile: '/lab/ca.pem', usage: 'verify'}]});
@@ -177,8 +196,8 @@ async function transfer(user, reality, legacy = false) {
         log: {loglevel: 'warning'},
         inbounds: [{listen: local, protocol: 'socks', port: 23999, settings: {auth: 'noauth'}}],
         outbounds: [{protocol: 'vless', settings: {vnext: [{address: local, port,
-            users: [{id: user, flow, encryption: 'none'}]}]},
-            streamSettings: {network: 'raw', security, [security + 'Settings']: settings}}],
+            users: [{id: user, flow: web ? '' : flow, encryption: 'none'}]}]},
+            streamSettings: {network: 'raw', security, [security + 'Settings']: settings, ...web?.settings}}],
     };
     const child = spawn('/usr/local/bin/xray', ['run', '-config', 'stdin:', '-format', 'json'],
                         {stdio: ['pipe', 'ignore', 'ignore']});
@@ -223,9 +242,8 @@ async function start(custom, dual = false, checksumMismatch = false) {
     if (custom) assert.equal(createHash('sha256').update(fs.readFileSync(actual)).digest('hex'), sha256);
     const health = await request('xray/healthcheck');
     assert.equal(health.isAlive, true);
-    assert.equal(health.nodeVersion, '3.4.6');
-    if (custom) assert.notEqual(health.xrayVersion, '26.11.9');
-    else assert.equal(health.xrayVersion, '26.11.9');
+    assert.equal(health.nodeVersion, expectedNode);
+    assert.equal(health.xrayVersion, custom ? candidate : stock);
     console.log('PASS node', health.nodeVersion, custom ? 'candidate' : 'stock', 'version', health.xrayVersion);
 }
 
@@ -283,6 +301,10 @@ async function main() {
         await transfer(id, true);
         await transfer(id, false, true);
         console.log('PASS forced restart and REALITY plus local legacy TLS on one public port');
+        for (const [transport, web] of Object.entries(webTransports)) {
+            await transfer(id, true, false, web);
+            console.log('PASS managed', transport, 'and RAW listeners together');
+        }
         await start(false);
         await transfer(id, false);
         console.log('PASS restore bundled core and transfer');

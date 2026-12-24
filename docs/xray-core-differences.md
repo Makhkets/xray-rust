@@ -2334,6 +2334,7 @@ close an untested compatibility item.
 The downstream [server package](../server/README.md) has a separate
 configuration entry point, runtime and lockfile. Its interop tests use a
 Go Xray-core v26.11.9 client and the remnanode SDK. They cover RAW VLESS
-with TLS and REALITY, Vision, UDP, dynamic users and selected management
-methods. See that package for unsupported transports and deployment limits.
+with TLS and REALITY, Vision, UDP, HTTP/2 gRPC and XHTTP stream-one,
+dynamic users and selected management methods. See that package for
+unsupported transports and deployment limits.
 The shared client configuration contract remains unchanged.

@@ -50,7 +50,10 @@ pub fn domain(s: &str) -> Result<TargetAddr> {
     Ok(TargetAddr::Domain(s.to_owned()))
 }
 
-async fn destination<R: AsyncRead + Unpin>(io: &mut R, network: Network) -> Result<Target> {
+async fn destination<R: AsyncRead + Unpin + ?Sized>(
+    io: &mut R,
+    network: Network,
+) -> Result<Target> {
     let port = io.read_u16().await?;
     ensure!(port != 0, "invalid port");
     let addr = match io.read_u8().await? {
@@ -66,7 +69,11 @@ async fn destination<R: AsyncRead + Unpin>(io: &mut R, network: Network) -> Resu
     Ok(Target::new(addr, port, network))
 }
 
-pub async fn read<R: AsyncRead + Unpin>(io: &mut R, users: &Users, tls13: bool) -> Result<Request> {
+pub async fn read<R: AsyncRead + Unpin + ?Sized>(
+    io: &mut R,
+    users: &Users,
+    tls13: bool,
+) -> Result<Request> {
     let version = io.read_u8().await?;
     if version != 0 {
         return Ok(Request::Fallback(vec![version]));

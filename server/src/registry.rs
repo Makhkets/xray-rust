@@ -29,6 +29,7 @@ struct Index {
 pub struct Users {
     index: RwLock<Index>,
     default_vision: bool,
+    vision_allowed: bool,
     routed: bool,
 }
 
@@ -47,6 +48,13 @@ impl Users {
             routed,
             index: RwLock::default(),
             default_vision: flow == VISION,
+            vision_allowed: true,
+        }
+    }
+    pub fn for_http2(routed: bool) -> Self {
+        Self {
+            vision_allowed: false,
+            ..Self::with_routes("", routed)
         }
     }
     // With an explicit vlessRoute policy use the same account identifier
@@ -65,6 +73,7 @@ impl Users {
         let key = self.account_key(c.id);
         if key.is_nil()
             || c.level != 0
+            || (!self.vision_allowed && !c.flow.is_empty())
             || (!c.email.is_empty() && !valid_name(&c.email))
             || !matches!(c.flow.as_str(), "" | VISION)
         {
@@ -397,6 +406,22 @@ mod tests {
         assert!(!b.find(&id).unwrap().cancel.is_cancelled());
         assert!(!b.find(&id).unwrap().vision);
     }
+    #[test]
+    fn http2_denies_dynamic_vision_credentials() {
+        let users = Users::for_http2(false);
+        let id = Uuid::from_u128(1234);
+        let client = |flow: &str| Client {
+            id,
+            email: "sample".to_owned(),
+            flow: flow.to_owned(),
+            level: 0,
+        };
+        assert_eq!(users.add(client(VISION)), Err(AddError::Invalid));
+        assert_eq!(users.count(), 0);
+        users.add(client("")).unwrap();
+        assert!(!users.find(&id).unwrap().vision);
+    }
+
     #[test]
     fn refcounts_and_atomic_traffic_reset() {
         let meters = Meters::new(Policy {

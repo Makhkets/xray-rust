@@ -1,10 +1,12 @@
 //! Prepare the complete profile before accepting any connections.
 use crate::api::{self, Management, Services};
 use crate::config::{Inbound, Profile};
+use crate::http2;
 use crate::registry::{Meters, Users};
 use crate::relay::{Session, Stream};
 use crate::security::{Accepted, Security};
 use crate::vless::{self, Command, Request};
+use crate::wire_io::Carrier;
 use anyhow::{anyhow, bail, Context, Result};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{BTreeMap, HashMap};
@@ -20,7 +22,26 @@ use tokio_util::sync::CancellationToken;
 use xray_core_rs::{server_adapter::Engine, Core};
 use xray_proxy::vless::{VisionStream, DEFAULT_VISION_SEED};
 
+#[derive(Copy, Clone)]
+struct Endpoints {
+    local: SocketAddr,
+    peer: SocketAddr,
+}
+enum Channel {
+    Raw(Carrier),
+    Http(Box<http2::WebStream>),
+}
+impl Channel {
+    fn stream(&mut self) -> &mut dyn Stream {
+        match self {
+            Self::Raw(raw) => raw,
+            Self::Http(web) => web.as_mut(),
+        }
+    }
+}
+
 struct Listener {
+    http2: Option<http2::Mode>,
     input: Inbound,
     security: Security,
     users: Arc<Users>,
@@ -44,6 +65,7 @@ struct State {
     meters: Arc<Meters>,
     udp_slots: Arc<Semaphore>,
     udp_bytes: Arc<Semaphore>,
+    http_bytes: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
     peers: Peers,
@@ -93,8 +115,8 @@ impl State {
 
 impl Listener {
     async fn handle(
-        &self,
-        state: &State,
+        self: Arc<Self>,
+        state: Arc<State>,
         stream: TcpStream,
         peer: SocketAddr,
         permit: OwnedSemaphorePermit,
@@ -123,7 +145,7 @@ impl Listener {
             }
             SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
         }
-        let mut stream = match timeout_at(until, self.security.accept(stream)).await?? {
+        let stream = match timeout_at(until, self.security.accept(stream)).await?? {
             Accepted::Legacy {
                 socket,
                 target,
@@ -134,11 +156,58 @@ impl Listener {
             }
             Accepted::Secure(stream) => stream,
         };
-        let tls13 = stream.tls13();
-        let request = timeout_at(until, vless::read(&mut stream, &self.users, tls13)).await??;
+        let endpoints = Endpoints { local, peer };
+        if let Some(mode) = &self.http2 {
+            if self.input.stream_settings.security == "tls" && stream.alpn() != b"h2" {
+                bail!("h2 not negotiated")
+            }
+            let limits = http2::Limits {
+                until,
+                idle: state.engine.idle_timeout(),
+                connections: &state.sessions,
+                handshakes: &state.handshakes,
+                pool: &state.http_bytes,
+            };
+            return http2::serve(stream, mode, limits, permit, |web, auth| {
+                let listener = self.clone();
+                let state = state.clone();
+                let deadline = tokio::time::Instant::now() + state.engine.handshake_timeout();
+                async move {
+                    let _ = listener
+                        .process(
+                            &state,
+                            endpoints,
+                            Channel::Http(Box::new(web)),
+                            auth,
+                            deadline,
+                        )
+                        .await;
+                }
+            })
+            .await;
+        }
+        self.process(&state, endpoints, Channel::Raw(stream), permit, until)
+            .await
+    }
+
+    async fn process(
+        &self,
+        state: &State,
+        endpoints: Endpoints,
+        mut channel: Channel,
+        permit: OwnedSemaphorePermit,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        let Endpoints { local, peer } = endpoints;
+        let tls13 = matches!(&channel,Channel::Raw(s) if s.tls13());
+        let request =
+            timeout_at(until, vless::read(channel.stream(), &self.users, tls13)).await??;
         drop(permit);
         match request {
             Request::Fallback(prefix) => {
+                let Channel::Raw(mut stream) = channel else {
+                    bail!("no VLESS fallback on HTTP/2")
+                };
                 let fallbacks = &self.input.settings.fallbacks;
                 let target = fallbacks
                     .iter()
@@ -174,14 +243,16 @@ impl Listener {
                 };
                 let run = async {
                     timeout_at(until, async {
-                        stream.write_all(&[0, 0]).await?;
-                        stream.flush().await
+                        channel.stream().write_all(&[0, 0]).await?;
+                        channel.stream().flush().await
                     })
                     .await??;
-                    let client: Box<dyn Stream> = if vision {
-                        Box::new(VisionStream::new(stream, wire_id, DEFAULT_VISION_SEED))
-                    } else {
-                        Box::new(stream)
+                    let client: Box<dyn Stream> = match channel {
+                        Channel::Raw(stream) if vision => {
+                            Box::new(VisionStream::new(stream, wire_id, DEFAULT_VISION_SEED))
+                        }
+                        Channel::Raw(stream) => Box::new(stream),
+                        Channel::Http(web) => web,
                     };
                     match command {
                         Command::Tcp(target) => session.tcp(client, target).await,
@@ -228,7 +299,7 @@ impl Listener {
                     tasks.spawn(async move{
                         let _session=session;
                         // Never render transport errors or user-supplied values.
-                        let _ = input.handle(&state, stream, peer, handshake).await;
+                        let _ = input.handle(state, stream, peer, handshake).await;
                     });
                 }
             }
@@ -242,10 +313,13 @@ impl Server {
     pub fn prepare(profile: Profile, test_loopback: bool) -> Result<Self> {
         let mut listeners = Vec::new();
         for (i, mut input) in profile.inbounds.into_iter().enumerate() {
-            let users = Arc::new(Users::with_routes(
-                &input.settings.flow,
-                !profile.filters.is_empty(),
-            ));
+            let http2 = http2::Mode::parse(&input.stream_settings)?;
+            let routed = !profile.filters.is_empty();
+            let users = Arc::new(if http2.is_some() {
+                Users::for_http2(routed)
+            } else {
+                Users::with_routes(&input.settings.flow, routed)
+            });
             for (j, user) in std::mem::take(&mut input.settings.clients)
                 .into_iter()
                 .enumerate()
@@ -258,6 +332,7 @@ impl Server {
                 .with_context(|| format!("inbounds[{i}] transport"))?;
             input.stream_settings.reality_settings = None;
             listeners.push(Arc::new(Listener {
+                http2,
                 input,
                 security,
                 users,
@@ -308,6 +383,7 @@ impl Server {
             meters: self.meters.clone(),
             udp_slots: Arc::new(Semaphore::new(8192)),
             udp_bytes: Arc::new(Semaphore::new(16 * 1024 * 1024)),
+            http_bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             sessions: Arc::new(Semaphore::new(32768)),
             handshakes: Arc::new(Semaphore::new(1024)),
             peers: Default::default(),

@@ -54,6 +54,8 @@ pub struct RealityServerConfig {
     pub max_client_version: Option<[u8; 3]>,
     /// Supported TLS 1.3 cipher suites (empty = use defaults)
     pub cipher_suites: Vec<CipherSuite>,
+    /// Enable HTTP/2 only when the outer ClientHello offered h2.
+    pub h2: bool,
 }
 
 /// Handshake state machine for REALITY server
@@ -542,7 +544,7 @@ impl RealityServerConnection {
         let (cert, signing_key) = generate_hmac_certificate(&info.auth_key, dest_hostname)?;
 
         // Build encrypted handshake messages
-        let encrypted_extensions = construct_encrypted_extensions()?;
+        let encrypted_extensions = construct_encrypted_extensions(self.config.h2)?;
         handshake_transcript.update(&encrypted_extensions);
 
         let certificate = construct_certificate(cert)?;
@@ -1046,6 +1048,7 @@ mod tests {
             min_client_version: None,
             max_client_version: None,
             cipher_suites: Vec::new(),
+            h2: false,
         };
 
         let conn = RealityServerConnection::new(config).unwrap();
@@ -1065,6 +1068,7 @@ mod tests {
             min_client_version: None,
             max_client_version: None,
             cipher_suites: Vec::new(),
+            h2: false,
         };
 
         let mut conn = RealityServerConnection::new(config).unwrap();

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Black-box Xray and Remnawave interop. All sockets and fixtures are local."""
 import argparse
+import copy
 from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -227,7 +228,7 @@ class Lab:
         check(child.returncode == 0, "server failed graceful shutdown")
 
     @contextmanager
-    def client(self, mode, user=None, flow=VISION, sid=None, idle=None):
+    def client(self, mode, user=None, flow=VISION, sid=None, idle=None, port_override=None, transport=None):
         port = available()
         security = "reality" if mode == "reality" else "tls"
         settings = dict(serverName=NAME, fingerprint="edge" if mode == "tls" else "firefox")
@@ -237,7 +238,9 @@ class Lab:
             settings.update(disableSystemRoot=True, certificates=[dict(certificateFile=str(self.cert), usage="verify")])
         stream = dict(network="raw", security=security)
         stream[security + "Settings"] = settings
-        target = self.tls if mode == "tls" else self.reality
+        if transport:
+            stream.update(transport)
+        target = port_override or (self.tls if mode == "tls" else self.reality)
         entry = dict(id=user or self.uuid, flow=flow, encryption="none")
         cfg = dict(log=dict(loglevel="warning"),
                    inbounds=[dict(protocol="socks", listen=LOCAL, port=port,
@@ -525,6 +528,50 @@ class Lab:
         check(token not in self.log.read_text(), "config token reached log")
         print("PASS managed abstract socket, node CLI, private destination rejection", flush=True)
 
+    def http2(self):
+        original = self.cfg
+        self.cfg = self.profile()
+        methods = [
+            ("tls", dict(network="grpc", grpcSettings=dict(serviceName="example"))),
+            ("reality", dict(network="grpc", grpcSettings=dict(serviceName="example"))),
+            ("reality", dict(network="grpc", grpcSettings=dict(serviceName="example", multiMode=True))),
+            ("reality", dict(network="grpc", grpcSettings=dict(serviceName="/example/use"))),
+            ("reality", dict(network="grpc")),
+            ("reality", dict(network="xhttp", xhttpSettings=dict(path="/unit", mode="auto"))),
+            ("tls", dict(network="xhttp", xhttpSettings=dict(path="/unit", mode="stream-one"))),
+        ]
+        ports = []
+        for index, (mode, transport) in enumerate(methods):
+            port = available()
+            check(port not in ports and port not in (self.tls, self.reality), "duplicate test port")
+            ports.append(port)
+            inbound = copy.deepcopy(self.cfg["inbounds"][1 if mode == "tls" else 2])
+            inbound.update(tag=f"web{index}", port=port, settings=dict(
+                decryption="none", clients=[dict(id=self.plain_uuid, email="plain", level=0)]))
+            inbound["streamSettings"].update(transport)
+            self.cfg["inbounds"].append(inbound)
+        try:
+            with self.run():
+                for (mode, transport), port in zip(methods, ports):
+                    with self.client(mode, self.plain_uuid, "", port_override=port, transport=transport) as proxy:
+                        self.exchange(proxy, False, 2 * 1024 * 1024 + 19)
+                        self.exchange(proxy, True, 131081)
+                        self.datagrams(proxy)
+                        with ThreadPoolExecutor(max_workers=6) as pool:
+                            jobs = [pool.submit(self.exchange, proxy, i % 2, 32779) for i in range(12)]
+                            for job in jobs:
+                                job.result()
+                    print("PASS", mode, transport, "TCP, TLS, UDP and concurrent streams", flush=True)
+                bad = dict(network="grpc", grpcSettings=dict(serviceName="unconfigured"))
+                with self.client("tls", self.plain_uuid, "", port_override=ports[0], transport=bad) as proxy:
+                    self.negative(proxy)
+                with self.client("reality", str(uuid.uuid4()), "", port_override=ports[-2],
+                                 transport=methods[-2][1]) as proxy:
+                    self.negative(proxy)
+                print("PASS HTTP/2 path and identity rejection", flush=True)
+        finally:
+            self.cfg = original
+
     def suite(self):
         self.native_udp()
         for port in (self.tls, self.reality):
@@ -593,6 +640,7 @@ def main():
             lab.managed()
             lab.renew()
             lab.routed()
+            lab.http2()
         except BaseException:
             for log in (lab.log, lab.path / "client.log"):
                 if log.exists():

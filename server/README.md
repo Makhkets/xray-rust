@@ -48,22 +48,26 @@ can access its management socket.
 
 ## Remnawave Node integration
 
-[The node lab](tools/node-lab/run.sh) runs the pinned Remnawave Node 3.4.6
-Linux amd64 image on loopback only. It creates a disposable CA, mTLS and
+[The node lab](tools/node-lab/run.sh) runs a pinned Remnawave Node
+Linux amd64 image on loopback only. The merge gate tests versions 3.4.6,
+3.4.5, 3.4.4 and 3.4.1. The default for an individual run is 3.4.6. It creates a disposable CA, mTLS and
 JWT keys, starts the original node through s6 and serves the candidate
 binary over a private HTTPS endpoint. It checks rejection of an incorrect
 digest, installation, node health, TLS and REALITY transfers to an isolated
 SOCKS server, REST user changes, traffic accounting, a restart without
-downloading again, and a return to the bundled Go binary with a new transfer.
+downloading again, coexisting RAW, gRPC and XHTTP listeners, and a return
+to the bundled Go binary with a new transfer. The synthetic node request
+uses the panel's inbound-level flow and minimal per-user ID and email.
 
 ~~~sh
-bash server/tools/node-lab/run.sh server/target/release/xray-rust-server
+bash server/tools/node-lab/run.sh server/target/release/xray-rust-server 3.4.6
 ~~~
 
 Use Docker in an isolated builder. A rootless runner can instead set
 <code>XRAY_NODE_LAB_RUNNER</code> to a trusted executable accepting the
-temporary fixture directory. It must mount it read-only at /lab in a
-disposable copy of the exact image, run /bin/sh /lab/entry.sh as PID 1
+temporary fixture directory. It must use node-image and node-version
+from that directory to select the pinned image by digest. Mount the
+directory read-only at /lab in a disposable copy of that image, run /bin/sh /lab/entry.sh as PID 1
 with an isolated network and propagate the exit status. Never mount a
 Docker socket or production files inside the node.
 
@@ -82,6 +86,7 @@ A shared profile can change multiple nodes at once.
 | Capability | Coverage |
 | --- | --- |
 | Inbound | VLESS v0, UUID, level 0, decryption none, TCP/RAW over TLS or REALITY, optional xtls-rprx-vision |
+| HTTP/2 | VLESS without Vision over gRPC Tun and TunMulti, XHTTP stream-one and the default REALITY auto client with no split download settings |
 | TLS | Multiple PEM file or inline key pairs, SNI selection, optional strict SAN checking, ALPN and local fallbacks, one-minute or SIGHUP reload |
 | REALITY | Explicit SNI list and short IDs, X25519, mandatory loopback TLS target on the same node, legacy TLS client compatibility |
 | Data | TCP, native UDP and UDP-only XUDP associations with bounded destinations. Direct connections reject nonpublic addresses |
@@ -109,6 +114,9 @@ python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 256
 
 Use <code>--mode tls</code> or <code>--mode legacy</code> to exercise the other
 entry points. <code>--stock</code> runs the Go server as a control.
+For a mixed run, add <code>--users 60000 --plain-percent 25 --rounds 3 --size 8192</code>.
+The Vision driver uses one active user from each configured roster. The
+registry driver uses a distinct user for every active connection.
 More than 512 Vision sessions require a network namespace with only
 loopback. Check file descriptor and ephemeral port limits before scaling.
 The resident memory report covers just the server. It excludes kernel
@@ -130,13 +138,31 @@ Check file-backed certificate rotation by sending SIGHUP to the core and
 opening a new verified TLS connection. If a new key pair is invalid the
 entire old set stays in service.
 
+## Internet check on a test host
+
+The offline suite never runs this step. On an authorized test host, run
+the following unprivileged with the same pinned Go reference. Both
+servers and the synthetic SOCKS client listen on loopback. Curl verifies
+public HTTPS certificates and compares the exit address with a direct
+IPv4 request. It checks five status responses, a page and a 1 MiB file
+through TLS, REALITY and the legacy TLS path. This contacts ipify,
+Cloudflare and example.com. It does not read live subscriptions.
+
+~~~sh
+python3 server/tools/egress.py --public-https --binary "$bin"
+~~~
+
 ## Limits
 
 This is a candidate for isolated integration tests. A successful config check
 alone does not demonstrate feature parity or production reliability. VLESS
-encryption, reverse mode, general TCP Mux, non-RAW listeners, public fallback
-destinations, PROXY headers and dynamic creation of listeners are outside
-this package. The TLS adapter currently accepts an OCSP refresh interval as
+encryption, reverse mode, general TCP Mux, WebSocket and QUIC listeners,
+public fallback destinations, PROXY headers and dynamic creation of
+listeners are outside this package. The HTTP/2 adapter bounds gRPC
+messages at 256 KiB and accepts simple service and method paths.
+It handles bidirectional XHTTP on one HTTP/2 POST. Split uploads,
+separate download connections and custom padding modes require a
+different transport. Do not select this build if clients request them. The TLS adapter currently accepts an OCSP refresh interval as
 profile metadata and does not fetch OCSP responses. REALITY uses the
 [extracted server record implementation](vendor/shoes-reality/ORIGIN.md).
 It does not implement every extension of the Go reference. Test your clients
@@ -182,7 +208,10 @@ to an executable that receives the absolute candidate directory followed by
 <code>bash server/tools/verify.sh</code> and propagates the check's exit status.
 The default runner executes the command in the candidate directory.
 Verification includes traffic tests, small synthetic load tests and the pinned node lab above. Use a clean loopback
-network for tests. The client and server require separate build caches.
+network for tests. Run bulk Vision benchmarks separately from the client
+tests because they share the Linux per-user pipe memory quota. The full
+upstream integration suite also needs a route for documentation-only
+addresses. A dummy interface inside a private namespace suffices. The client and server require separate build caches.
 With <code>CARGO_TARGET_DIR</code> set, verification places client artifacts
 in its parent/ subdirectory and server artifacts directly in it.
 

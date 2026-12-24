@@ -9,3 +9,7 @@ The crate keeps its protocol modules private. This extraction retains the server
 Local changes remove diagnostic logging (including session identifiers),
 remove variables used exclusively in diagnostics, and re-export the existing
 server configuration decoders. No protocol logging is enabled by the adapter.
+
+The adapter can select the HTTP/2 ALPN extension for HTTP/2 listeners
+after the ClientHello parser confirms an h2 offer. The RAW listener
+retains the original empty extension list.

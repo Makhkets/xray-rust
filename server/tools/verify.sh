@@ -53,5 +53,7 @@ bin="${CARGO_TARGET_DIR:-server/target}/release/xray-rust-server"
 timeout -k 15s 5m python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
 timeout -k 15s 5m python3 server/tools/load.py --binary "$bin" --users 10000 --active 128
 timeout -k 15s 5m python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 128
-timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin"
+for version in 3.4.6 3.4.5 3.4.4 3.4.1; do
+    timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin" "$version"
+done
 sha256sum "$bin"

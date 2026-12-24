@@ -91,7 +91,7 @@ pub fn construct_server_hello(
 }
 
 /// Construct EncryptedExtensions message
-pub fn construct_encrypted_extensions() -> Result<Vec<u8>> {
+pub fn construct_encrypted_extensions(h2: bool) -> Result<Vec<u8>> {
     let mut encrypted_extensions = Vec::new();
 
     // EncryptedExtensions structure:
@@ -102,15 +102,21 @@ pub fn construct_encrypted_extensions() -> Result<Vec<u8>> {
 
     encrypted_extensions.push(HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS);
 
-    // Empty extensions for minimal setup
-    let extensions_length: u16 = 0;
-    let payload_length = 2; // Just the extensions_length field
+    // RFC 7301: ALPN, one selected protocol in the protocol name list.
+    let extensions: &[u8] = if h2 {
+        &[0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2']
+    } else {
+        &[]
+    };
+    let extensions_length = extensions.len() as u16;
+    let payload_length = 2 + extensions.len();
 
     // Payload length (3 bytes)
     encrypted_extensions.extend_from_slice(&[0x00, 0x00, payload_length as u8]);
 
     // Extensions length (2 bytes)
     encrypted_extensions.extend_from_slice(&extensions_length.to_be_bytes());
+    encrypted_extensions.extend_from_slice(extensions);
 
     Ok(encrypted_extensions)
 }
@@ -447,7 +453,7 @@ mod tests {
 
     #[test]
     fn test_construct_encrypted_extensions() {
-        let result = construct_encrypted_extensions();
+        let result = construct_encrypted_extensions(false);
         assert!(result.is_ok());
         let msg = result.unwrap();
         assert_eq!(msg[0], HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS);

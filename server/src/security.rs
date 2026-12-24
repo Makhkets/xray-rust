@@ -101,7 +101,7 @@ fn load_pair(
     Ok(Arc::new(certified))
 }
 
-fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
+fn load_tls(cfg: &Tls, h2: bool) -> Result<Arc<ServerConfig>> {
     ensure!(
         !cfg.certificates.is_empty(),
         "at least one TLS certificate is required"
@@ -150,10 +150,17 @@ fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
         );
         tls.alpn_protocols.push(alpn.as_bytes().to_vec());
     }
+    if h2 {
+        ensure!(
+            tls.alpn_protocols.is_empty() || tls.alpn_protocols.iter().any(|a| a == b"h2"),
+            "HTTP/2 listener requires h2 ALPN"
+        );
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+    }
     Ok(Arc::new(tls))
 }
 
-fn load_reality(cfg: &Reality) -> Result<Security> {
+fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     // Existing mixed profiles may also list legacy IP literals and an
     // empty string. Neither is a DNS SNI or a wildcard. Unnamed clients
     // follow the local TLS path, never the REALITY admission path.
@@ -196,6 +203,7 @@ fn load_reality(cfg: &Reality) -> Result<Security> {
         min_client_version: None,
         max_client_version: None,
         cipher_suites: vec![],
+        h2,
     };
     Ok(Security::Reality {
         template,
@@ -204,7 +212,7 @@ fn load_reality(cfg: &Reality) -> Result<Security> {
     })
 }
 
-fn hello_name(bytes: &[u8]) -> Option<String> {
+fn hello_name(bytes: &[u8]) -> Option<(String, bool)> {
     // Require a well-formed ClientHello before handing it to the record library.
     let mut acceptor = Acceptor::default();
     let mut src = bytes;
@@ -213,7 +221,11 @@ fn hello_name(bytes: &[u8]) -> Option<String> {
             return None;
         }
         if let Some(hello) = acceptor.accept().ok()? {
-            return hello.client_hello().server_name().map(str::to_owned);
+            let parsed = hello.client_hello();
+            let offers_h2 = parsed
+                .alpn()
+                .is_some_and(|mut names| names.any(|name| name == b"h2"));
+            return Some((parsed.server_name()?.to_owned(), offers_h2));
         }
     }
     None
@@ -221,20 +233,25 @@ fn hello_name(bytes: &[u8]) -> Option<String> {
 
 impl Security {
     pub fn from_stream(stream: &Stream) -> Result<Self> {
+        let h2 = matches!(stream.network.as_str(), "grpc" | "xhttp");
         if let Some(tls) = &stream.tls_settings {
-            return Ok(Self::Tls(ArcSwap::from(load_tls(tls)?)));
+            return Ok(Self::Tls(ArcSwap::from(load_tls(tls, h2)?)));
         }
         load_reality(
             stream
                 .reality_settings
                 .as_ref()
                 .context("missing REALITY")?,
+            h2,
         )
     }
     pub fn reload(&self, settings: &Stream) -> Result<()> {
         if let (Self::Tls(active), Some(cfg)) = (self, &settings.tls_settings) {
             // A failed renewal must never evict a working key pair.
-            active.store(load_tls(cfg)?);
+            active.store(load_tls(
+                cfg,
+                matches!(settings.network.as_str(), "grpc" | "xhttp"),
+            )?);
         }
         Ok(())
     }
@@ -247,7 +264,10 @@ impl Security {
                 target,
             } => {
                 let prefix = read_first(&mut socket).await?;
-                let auth = hello_name(&prefix).and_then(|host| {
+                let auth = hello_name(&prefix).and_then(|(host, offers_h2)| {
+                    if template.h2 && !offers_h2 {
+                        return None;
+                    }
                     if !names.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
                         return None;
                     }
