@@ -22,13 +22,16 @@ import sys
 import tempfile
 import time
 
-TAG = "server-v0.1.2-rc.1"
-SHA = "7963100c63880b3461dee5209c4b012b53fff44fc554b2ecbd2459e2192e0ced"
+TAG = "server-v0.1.3-rc.1"
+SHA = "50e46ee6adbebb560fd189b5f10051afc255c995fe45d7d9c927262c1241a293"
 URL = f"https://github.com/Makhkets/xray-rust/releases/download/{TAG}/xray-rust-server-linux-amd64"
 PROJECT = Path("/opt/remnanode")
 STORE = Path("/opt/xray-rust")
 SERVICE = "remnanode"
 BIND = "/usr/local/bin/xray"
+COMPAT = "/usr/local/bin/xray-compat"
+HELPER_PATH = "XRAY_SERVER_COMPAT_XRAY"
+HELPER_SHA = "XRAY_SERVER_COMPAT_SHA256"
 STOCK_346 = "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
 STOCK_344 = "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1"
 STOCK_341 = "64d46afb80adea1bf97a0d467e83f4a9ac1ebd0995891e84bca3f1a1d1affb1d"
@@ -41,6 +44,8 @@ IMAGES = {
     "8f5a41708dfa86acc2561a520c9b40e2ff30812a16c28cf6bba6c365ca0f7d65": STOCK_346,
     "8185ac6fc87319cfe8c72de8756476f37140b6cfbb4426f313876c30b818f015": STOCK_344,
     "19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70": STOCK_344,
+    "793f4ac52289f680ea2b12be8047e93f68b710c22ca93b52b9448a6fef7eaaa6": STOCK_341,
+    "b45a7003bd28b1fa0473455eb2025f9bc3e0f5939387f09ce3774d0d6c87751c": STOCK_341,
     "c6e9c0851ac725b75a26bdc5b6208980a49ae65a7d605ab96a5ad1732ea4df1f": STOCK_341,
     "0cdf386dd49f360fc885bb34bde21132e478e40f0deac62d616086ec0fa9257e": STOCK_341,
 }
@@ -169,7 +174,8 @@ def assert_service(svc):
     require(env.get("SECRET_KEY") and str(env.get("NODE_PORT", "")).isdigit(), "Node environment incomplete")
     require(not (svc.get("entrypoint") or svc.get("command") or svc.get("build")
                  or svc.get("privileged") or env.get("CUSTOM_CORE_URL")), "Custom command, image or loader")
-    require(not set(CONTROL).intersection(env), "Base Compose already sets server overrides")
+    require(not set((*CONTROL, HELPER_PATH, HELPER_SHA)).intersection(env), "Base Compose already sets server overrides")
+    require(all(v["target"] != COMPAT for v in svc.get("volumes", [])), "Helper mount already exists")
 
 
 def image_pin(image, info):
@@ -206,7 +212,7 @@ def mounts(svc):
     return [v for v in svc.get("volumes", []) if v["target"] == BIND]
 
 
-def make_overlay(pin, core, settings):
+def make_overlay(pin, core, settings, compat=None):
     require(re.fullmatch("[a-f0-9]{64}", core), "Invalid binary digest")
     source = str(STORE / core / "xray-rust-server")
     svc = dict(image=pin, volumes=[dict(type="bind", source=source, target=BIND, read_only=True,
@@ -215,7 +221,12 @@ def make_overlay(pin, core, settings):
         require(set(settings) <= set(CONTROL) and all(
             isinstance(v, str) and 0 < len(v) <= 16384 and not any(ch in v for ch in "$\n\r\0")
             for v in settings.values()), "Invalid server settings")
-        svc["environment"] = settings
+        svc["environment"] = settings.copy()
+    if compat:
+        require(re.fullmatch(r"[a-f0-9]{64}", compat) and compat != core, "Invalid helper digest")
+        svc.setdefault("environment", {}).update({HELPER_PATH: COMPAT, HELPER_SHA: compat})
+        svc["volumes"].append(dict(type="bind", source=str(STORE / core / "xray-stock"), target=COMPAT,
+                                   read_only=True, bind={"create_host_path": False}))
     return {"services": {SERVICE: svc}}
 
 
@@ -227,11 +238,13 @@ def check_diff(original, updated, overlay):
     svc["image"] = patch["image"]
     svc["environment"].update(patch.get("environment", {}))
     vols = [v for v in svc.get("volumes", []) if v["target"] != BIND]
-    change = mounts(updated["services"][SERVICE])
-    require(len(change) == 1 and change[0].get("type") == "bind" and change[0].get("read_only")
-            and change[0].get("source") == patch["volumes"][0]["source"]
-            and not change[0].get("bind", {}).get("create_host_path"), "Read-only bind drift")
-    svc["volumes"] = vols + change
+    for wanted in patch["volumes"]:
+        change = [v for v in updated["services"][SERVICE].get("volumes", []) if v["target"] == wanted["target"]]
+        require(len(change) == 1 and change[0].get("type") == "bind" and change[0].get("read_only")
+                and change[0].get("source") == wanted["source"]
+                and not change[0].get("bind", {}).get("create_host_path"), "Read-only bind drift")
+        vols.extend(change)
+    svc["volumes"] = vols
     for tree in (expected, updated):
         tree["services"][SERVICE]["volumes"].sort(key=lambda target: target["target"])
     require(expected == updated, "Unrelated Compose changes")
@@ -277,7 +290,75 @@ def check_running(base, svc, info, image):
                     and host["LogConfig"]["Config"] == log.get("options", {}), "Logging drift")
 
 
-def sockets(info, required=None, expected=None):
+def owned_sockets(binary, transport, ports=None):
+    require(transport in ("tcp", "udp"), "Unknown transport")
+    option = "-ltnpe" if transport == "tcp" else "-lunpe"
+    data = subprocess.run(["ss", "-H", option], check=True, capture_output=True, timeout=20).stdout
+    owners = {}
+    for line in data.decode().splitlines():
+        addr = line.split()[3]
+        if ports is not None and addr.rsplit(":", 1)[-1] not in ports:
+            continue
+        for item in re.findall(r"pid=(\d+)", line):
+            try:
+                if os.path.samefile(binary, f"/proc/{int(item)}/exe"):
+                    if addr.startswith("*:"):
+                        require("v6only:0" in line, "Cannot verify dual-stack wildcard")
+                    owners.setdefault(item, []).append(addr)
+            except FileNotFoundError:
+                continue
+    return owners
+
+
+def extra_ports(cfg):
+    entries = cfg.get("inbounds", [])
+    require(isinstance(entries, list) and all(isinstance(item, dict) for item in entries),
+            "Expected an inbound list")
+    added = {}
+    for item in entries:
+        protocol = item.get("protocol")
+        if protocol in ("tunnel", "vless"):
+            continue
+        require(protocol in ("shadowsocks", "hysteria") and protocol not in added,
+                "Only one SS2022 and one Hysteria 2 listener can be delegated")
+        port = item.get("port")
+        require(type(port) is int and 1 <= port <= 65535
+                and sum(other.get("port") == port for other in entries) == 1, "Use distinct helper ports")
+        added[protocol] = str(port)
+    require(added and any(item.get("protocol") == "vless" for item in entries),
+            "Mixed mode requires VLESS and a second protocol")
+    return added
+
+
+def helper_plan(data, profile, expected):
+    require(expected == data["stock"] and expected != SHA, "Previous executable does not match helper pin")
+    ports = extra_ports(profile)
+    pid = str(data["pid"])
+    udp = owned_sockets(f"/proc/{pid}/exe", "udp", set(ports.values()))
+    require(set(udp) == {pid} and sorted(a.rsplit(":", 1)[1] for a in udp[pid]) == sorted(ports.values()),
+            "Missing UDP listener on the previous executable")
+    tcp = [a for a in data["listeners"] if a.rsplit(":", 1)[1] == ports.get("shadowsocks")]
+    require(len(tcp) == int("shadowsocks" in ports) and len(data["listeners"]) > len(tcp),
+            "TCP port split differs from the profile")
+    return dict(sha=expected, tcp=tcp, udp=sorted(udp[pid]))
+
+
+def check_helper(pid, parent, helper):
+    binary = f"/proc/{pid}/root{COMPAT}"
+    ports = {addr.rsplit(":", 1)[1] for addr in helper["udp"]}
+    udp = owned_sockets(binary, "udp", ports)
+    require(len(udp) == 1, "Missing helper UDP process")
+    child, addrs = next(iter(udp.items()))
+    require(sorted(addrs) == helper["udp"], "Helper UDP listener drift")
+    require(digest(f"/proc/{child}/exe") == helper["sha"], "Helper checksum mismatch")
+    status = Path(f"/proc/{child}/status").read_text()
+    require(re.search(rf"^PPid:\s+{int(parent)}$", status, re.MULTILINE), "Unexpected helper supervisor")
+    tcp = owned_sockets(binary, "tcp")
+    require(set(tcp) <= {child} and sorted(tcp.get(child, [])) == helper["tcp"], "Helper TCP listener drift")
+    return helper["tcp"]
+
+
+def sockets(info, required=None, expected=None, helper=None):
     pid = info["State"]["Pid"]
     require(info["State"]["Running"], "Node not running")
     if info["State"]["OOMKilled"]:
@@ -286,21 +367,16 @@ def sockets(info, required=None, expected=None):
     binary = f"/proc/{pid}/root{BIND}"
     link = docker("exec", SERVICE, "readlink", "/usr/local/bin/rw-core").decode().strip()
     require(link == BIND, "Unexpected active loader path")
-    data = subprocess.run(["ss", "-H", "-ltnpe"], check=True, capture_output=True, timeout=20).stdout
-    owner = {}
-    for line in data.decode().splitlines():
-        for item in re.findall(r"pid=(\d+)", line):
-            path = f"/proc/{int(item)}/exe"
-            try:
-                if os.path.samefile(binary, path):
-                    addr = line.split()[3]
-                    if addr.startswith("*:"):
-                        require("v6only:0" in line, "Cannot verify dual-stack wildcard")
-                    owner.setdefault(item, []).append(addr)
-            except FileNotFoundError:
-                continue
+    owner = owned_sockets(binary, "tcp")
     require(len(owner) == 1, "Expected a single core with TCP listeners")
     core, listeners = next(iter(owner.items()))
+    if helper:
+        if expected == SHA:
+            listeners = listeners + check_helper(pid, core, helper)
+        else:
+            ports = {addr.rsplit(":", 1)[1] for addr in helper["udp"]}
+            udp = owned_sockets(binary, "udp", ports)
+            require(set(udp) == {core} and sorted(udp[core]) == helper["udp"], "Previous UDP listener drift")
     if required:
         require(sorted(listeners) == required, "Listener drift")
     current = digest(f"/proc/{core}/exe")
@@ -377,16 +453,20 @@ def stage(data, source=None):
 
 def test_image(data, settings, test_config=None):
     binary = check_bundle(data)
+    entrypoint = "/usr/local/bin/check-core" if data.get("helper") else "/tmp/check-core"
     cmd = ["run", "--rm", "--pull", "never", "--network", "none", "--read-only",
            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "128",
            "--memory", "384m", "--cpus", "1", "--volumes-from", SERVICE + ":ro",
-           "--mount", f"type=bind,source={binary},target=/tmp/check-core,readonly"]
+           "--mount", f"type=bind,source={binary},target={entrypoint},readonly"]
+    if data.get("helper"):
+        cmd += ["--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+                "--mount", f"type=bind,source={binary.parent / 'xray-stock'},target={COMPAT},readonly"]
     for entry in inspect("inspect", SERVICE)["HostConfig"].get("Ulimits") or []:
         if entry["Name"] == "nofile":
             cmd.extend(["--ulimit", f"nofile={entry['Soft']}:{entry['Hard']}"])
     for key, value in settings.items():
         cmd.extend(["-e", key + "=" + value])
-    cmd.extend(["-i", "--entrypoint", "/tmp/check-core", data["pin"]])
+    cmd.extend(["-i", "--entrypoint", entrypoint, data["pin"]])
     version = docker(*cmd, "version").decode().splitlines()[0]
     require(version.startswith("Xray-Rust-Server " + TAG.split("server-v")[1].split("-")[0] + " "),
             "Unexpected version")
@@ -416,12 +496,18 @@ def plan(args):
     if args.settings:
         settings = json.loads(secure(args.settings.absolute(), private=True).read_text())
         require(isinstance(settings, dict), "Expected an environment object")
-    settings = preserve_families(settings, data["listeners"])
-    overlay = make_overlay(data["pin"], SHA, settings)
+    if args.compat_sha256 is not None:
+        require(args.test_config, "Mixed mode requires a complete managed --test-config")
+        cfg = json.loads(secure(args.test_config.absolute(), private=True).read_bytes())
+        data["helper"] = helper_plan(data, cfg, args.compat_sha256)
+    extra = data.get("helper", {}).get("tcp", [])
+    settings = preserve_families(settings, [s for s in data["listeners"] if s not in extra])
+    overlay = make_overlay(data["pin"], SHA, settings, args.compat_sha256)
     base, _, _ = review(data, overlay)
     stage(data, args.binary)
-    test_image(data, settings, args.test_config)
-    require(data == preview(args.previous_sha256), "Node changed during preparation")
+    test_image(data, overlay["services"][SERVICE].get("environment", {}), args.test_config)
+    require({k: v for k, v in data.items() if k != "helper"} == preview(args.previous_sha256),
+            "Node changed during preparation")
     data.update(overlay=overlay, created=int(time.time()), tool=digest(Path(__file__)))
     token = sha(encode(data))
     folder = STORE / "snapshots"
@@ -463,6 +549,10 @@ def active(data, combined):
     bind = [m for m in info["Mounts"] if m["Destination"] == BIND]
     require(len(bind) == 1 and not bind[0]["RW"] and bind[0]["Source"] == str(STORE / SHA / "xray-rust-server"),
             "Missing read-only core bind")
+    if data.get("helper"):
+        extra = [m for m in info["Mounts"] if m["Destination"] == COMPAT]
+        require(len(extra) == 1 and not extra[0]["RW"] and extra[0]["Source"] == str(STORE / SHA / "xray-stock"),
+                "Missing read-only helper bind")
     current = dict(line.split("=", 1) for line in info["Config"]["Env"])
     desired = combined["services"][SERVICE]["environment"]
     require(all(current.get(k) == v for k, v in desired.items()), "Environment drift")
@@ -474,7 +564,7 @@ def verify(data):
     check_overlay(data, override)
     check_bundle(data)
     require(config() == combined, "Default Compose command ignores or changes the override")
-    return sockets(active(data, combined), data["listeners"], SHA)[2]
+    return sockets(active(data, combined), data["listeners"], SHA, data.get("helper"))[2]
 
 
 def restore(data, deployed=True):
@@ -502,7 +592,7 @@ def wait_listener(data, stock=False, limit=110):
         require(info["Image"] == data["image"] and not info["RestartCount"]
                 and info["State"]["Running"] and not info["State"]["OOMKilled"], "Container not healthy")
         try:
-            return sockets(info, data["listeners"], data["stock"] if stock else SHA)[2]
+            return sockets(info, data["listeners"], data["stock"] if stock else SHA, data.get("helper"))[2]
         except Stop:
             if not stock:
                 require(not select.select([sys.stdin], [], [], 0)[0], "Control channel closed before readiness")
@@ -525,7 +615,7 @@ def confirm(data, until):
             return
         info = inspect("inspect", SERVICE)
         require(not info["RestartCount"] and info["State"]["Running"] and not info["State"]["OOMKilled"]
-                and sockets(info, data["listeners"], SHA)[2] == pid, "Core restarted")
+                and sockets(info, data["listeners"], SHA, data.get("helper"))[2] == pid, "Core restarted")
         say("TRIAL", int(time.monotonic() - ready), "s")
     raise Stop("Trial timed out")
 
@@ -582,6 +672,7 @@ def main():
         cmd = ops.add_parser(action)
         cmd.add_argument("--previous-sha256", help="Expected checksum of an existing local core bind")
         if action == "plan":
+            cmd.add_argument("--compat-sha256", help="Delegate SS2022 and Hysteria 2 to this trusted Go checksum")
             cmd.add_argument("--binary", type=Path, help="Local copy of the exact pinned release artifact")
             cmd.add_argument("--test-config", type=Path, help="Private JSON in the node's runtime format")
             cmd.add_argument("--settings", type=Path, help="Private JSON object of server environment options")

@@ -7,10 +7,12 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess as sp
+import sys
 import tempfile
 import time
 import uuid
 
+sys.dont_write_bytecode = True
 from interop import Lab, LOCAL, NAME, check, process, available, socks, exact
 
 

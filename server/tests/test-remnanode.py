@@ -96,6 +96,50 @@ class Installer(unittest.TestCase):
         with self.assertRaises(app.Stop):
             app.preserve_families({app.DUAL: "16443"}, fixed)
 
+    def test_protected_helper_binding_and_environment(self):
+        overlay = app.make_overlay(self.pin, app.SHA, {}, "b" * 64)
+        patch_service = overlay["services"][app.SERVICE]
+        self.assertEqual(patch_service["environment"][app.HELPER_PATH], app.COMPAT)
+        self.assertEqual(patch_service["environment"][app.HELPER_SHA], "b" * 64)
+        tree = copy.deepcopy(self.base)
+        dest = tree["services"][app.SERVICE]
+        dest["environment"].update(patch_service["environment"])
+        dest["image"] = self.pin
+        dest["volumes"].extend(copy.deepcopy(patch_service["volumes"]))
+        app.check_diff(self.base, tree, overlay)
+        dest["volumes"][-1]["read_only"] = False
+        with self.assertRaises(app.Stop):
+            app.check_diff(self.base, tree, overlay)
+        with self.assertRaises(app.Stop):
+            app.make_overlay(self.pin, app.SHA, {}, app.SHA)
+        with self.assertRaises(app.Stop):
+            app.make_overlay(self.pin, app.SHA, {app.HELPER_PATH: "/other"})
+        self.svc["environment"][app.HELPER_SHA] = "b" * 64
+        with self.assertRaises(app.Stop):
+            app.assert_service(self.svc)
+
+    def test_helper_ports_and_original_udp(self):
+        cfg = {"inbounds": [dict(protocol="vless", port=443), dict(protocol="shadowsocks", port=444),
+                            dict(protocol="hysteria", port=445)]}
+        data = dict(pid="1", stock="b" * 64, listeners=["*:443", "*:444"])
+        with patch.object(app, "owned_sockets", return_value={"1": ["*:445", "*:444"]}):
+            extra = app.helper_plan(data, cfg, data["stock"])
+            self.assertEqual(extra, dict(sha=data["stock"], tcp=["*:444"], udp=["*:444", "*:445"]))
+            with self.assertRaises(app.Stop):
+                app.helper_plan(data, cfg, app.SHA)
+        with patch.object(app, "owned_sockets", return_value={"1": ["*:445"]}):
+            with self.assertRaises(app.Stop):
+                app.helper_plan(data, cfg, data["stock"])
+        for port in (443, 445, "444", None, 65536):
+            cfg["inbounds"][1]["port"] = port
+            with self.assertRaises(app.Stop):
+                app.extra_ports(cfg)
+
+    def test_decline_mixed_if_protocol_is_unavailable(self):
+        for tags in (["hysteria"], ["vless"], ["vless", "unrelated"], ["vless", "hysteria", "hysteria"]):
+            with self.assertRaises(app.Stop):
+                app.extra_ports({"inbounds": [dict(protocol=tag, port=444+i) for i, tag in enumerate(tags)]})
+
     def test_image_pin(self):
         info = dict(Architecture="amd64", Os="linux", RepoDigests=[self.pin])
         self.assertEqual(app.image_pin(self.svc["image"], info), (self.pin, app.STOCK_346))

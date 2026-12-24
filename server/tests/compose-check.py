@@ -64,6 +64,14 @@ def test():
             assert app.config("-f", base.name)["services"]["remnanode"]["ulimits"]["nofile"]["soft"] == 1048576
             override.unlink()
             assert app.config() == original
+            mixed = app.make_overlay(svc["image"], "a" * 64, {app.DUAL: "443"}, "b" * 64)
+            combined = app.config("-f", base.name, "-f", "-", data=app.encode(mixed))
+            app.check_diff(original, combined, mixed)
+            app.write_new(override, app.encode(mixed))
+            assert app.config() == combined
+            assert app.config("-f", base.name) == original
+            override.unlink()
+            assert app.config() == original
     assert calls.count(("compose", "up")) == 2
     print("PASS Docker Compose config, init with/without certificates, overlay and rollback. No daemon.")
 
