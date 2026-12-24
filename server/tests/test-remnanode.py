@@ -55,6 +55,15 @@ class Installer(unittest.TestCase):
             with self.assertRaises(app.Stop):
                 app.make_overlay(self.pin, app.SHA, {app.NOFILE: value})
 
+    def test_optional_handshake_limit(self):
+        for value in ("1024", "8192", "16384"):
+            result = app.make_overlay(self.pin, app.SHA, {app.PENDING: value})
+            service, = result["services"].values()
+            self.assertEqual(service["environment"], {app.PENDING: value})
+        for value in ("1023", "16385", "+4096", "", " 1024", "8192\n", "4096.0"):
+            with self.assertRaises(app.Stop):
+                app.make_overlay(self.pin, app.SHA, {app.PENDING: value})
+
     def test_inherited_container_limits(self):
         app.check_limits(b"NOFILE 1024 524287 524288 65536 24576\n")
         app.check_limits(b"NOFILE 133120 133120 133120 32768 256")

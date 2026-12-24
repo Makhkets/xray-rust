@@ -18,6 +18,7 @@ binary to the documentation from its own tag. Version 0.1.2 accepts
 multi-record ClientHello messages and adds host-side capacity settings.
 Version 0.1.3 adds an opt-in [mixed profile](#mixed-profile) mode.
 Version 0.1.4 checks file limits and accepts the managed blocker in mixed mode.
+Version 0.1.5 adds an opt-in handshake limit and [local counters](#aggregate-diagnostics).
 
 ## Build and test
 
@@ -369,6 +370,33 @@ the inherited hard limit are rejected. The hard limit is never changed.
 effective soft, hard, total session and local TLS limits. The installer
 checks the four-per-session budget plus 2048 even for default capacity.
 
+The server admits up to 1024 simultaneous connection handshakes by
+default. Slow starts can fill that budget while CPU and RSS stay low.
+Track the receive queue and changes in Linux ListenDrops at peak load.
+For a host with adequate memory and the file budget above, set
+`XRAY_SERVER_MAX_HANDSHAKES` to an integer from 1024 through 16384.
+This keeps session limits and timeouts in place. Check the effect in
+isolation first with `tools/interop.py --binary PATH --pending 6200`
+and the pinned Go reference. The test needs a soft NOFILE of 133120.
+
+## Aggregate diagnostics
+
+The existing local Node stats API exposes cumulative process counters
+only for the exact query pattern `server>>>events>>>`. For example,
+use a trusted Xray CLI that supports stats queries and the node's
+abstract Unix socket name in the same network namespace.
+
+~~~sh
+xray-stock api statsquery --server="unix-abstract:${XTLS_API_SOCKET_PATH:?}" -pattern='server>>>events>>>'
+~~~
+
+Compare deltas over equal intervals. `capacity.handshake_wait` counts
+accepts that saw no free handshake slot. `capacity.session_full` counts
+rejections at the session cap. TLS, REALITY, VLESS request and TCP
+relay counters cover different steps, so they do not represent unique
+users. No client names, addresses or payloads are added. The query
+rejects reset requests and ordinary user statistics omit these keys.
+
 ## Internet check on a test host
 
 The offline suite never runs this step. On an authorized test host, run
@@ -402,7 +430,7 @@ Rust binary. This mode requires the managed Handler and Stats services.
 Supported additions are one Shadowsocks 2022 listener using
 <code>2022-blake3-aes-256-gcm</code> and a nonempty multi-user list,
 and one Hysteria 2 listener with TLS. Routing is static in mixed mode.
-Each process maintains its own balancer and probes. Version 0.1.4 accepts
+Each process maintains its own balancer and probes. Version 0.1.5 accepts
 the single managed BitTorrent blocking notification bound to the local
 socket and token used to fetch the profile. Both processes keep the rule.
 The API forwards removal of the blocker outbound to the helper. Other

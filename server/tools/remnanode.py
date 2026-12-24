@@ -22,8 +22,8 @@ import sys
 import tempfile
 import time
 
-TAG = "server-v0.1.4-rc.1"
-SHA = "66f046b5c948a5680e4e799a16ab8b01209f1ade8dfb008feb51fb9a647a05fd"
+TAG = "server-v0.1.5-rc.1"
+SHA = "5394afe7a41994ebee9fa5df5cc291daba71579d91a44ca4dde7e583c366cd98"
 URL = f"https://github.com/Makhkets/xray-rust/releases/download/{TAG}/xray-rust-server-linux-amd64"
 PROJECT = Path("/opt/remnanode")
 STORE = Path("/opt/xray-rust")
@@ -51,7 +51,8 @@ IMAGES = {
 }
 DUAL = "XRAY_SERVER_DUAL_PORTS"
 NOFILE = "XRAY_SERVER_NOFILE_SOFT"
-CONTROL = (DUAL, NOFILE, "XRAY_SERVER_REALITY_TARGETS", "XRAY_SERVER_LEGACY_CERT_NAME",
+PENDING = "XRAY_SERVER_MAX_HANDSHAKES"
+CONTROL = (DUAL, NOFILE, PENDING, "XRAY_SERVER_REALITY_TARGETS", "XRAY_SERVER_LEGACY_CERT_NAME",
            "XRAY_SERVER_LEGACY_IPV4", "XRAY_SERVER_MAX_SESSIONS", "XRAY_SERVER_LOCAL_TLS_SESSIONS")
 FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 
@@ -226,6 +227,10 @@ def make_overlay(pin, core, settings, compat=None):
             floor = settings[NOFILE]
             require(re.fullmatch(r"[0-9]{6,7}", floor) and 133120 <= int(floor) <= 1048576,
                     "Invalid XRAY_SERVER_NOFILE_SOFT")
+        if PENDING in settings:
+            count = settings[PENDING]
+            require(re.fullmatch(r"[0-9]{4,5}", count) and 1024 <= int(count) <= 16384,
+                    "Invalid XRAY_SERVER_MAX_HANDSHAKES")
         svc["environment"] = settings.copy()
     if compat:
         require(re.fullmatch(r"[a-f0-9]{64}", compat) and compat != core, "Invalid helper digest")
