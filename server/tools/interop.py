@@ -301,14 +301,35 @@ class Lab:
         return str(p)
 
     @contextmanager
-    def run(self):
+    def run(self, env=None):
         config = self.save(self.cfg, "server.json")
         args = [self.server, "run", "-config", config, "-format", "json", "--test-loopback"]
-        sp.run([*args, "-test"], check=True, timeout=15)
-        with process(args, self.tls, self.log) as child:
+        sp.run([*args, "-test"], check=True, timeout=15, env=env)
+        with process(args, self.tls, self.log, env=env) as child:
             ready(child, self.reality)
             yield
         check(child.returncode == 0, "server failed graceful shutdown")
+
+    def pending(self, count):
+        """Check interactive transfers alongside pending local client starts."""
+        check(1024 < count < 16384, "invalid pending connection count")
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        check(soft == resource.RLIM_INFINITY or soft >= 133120, "raise the lab's soft NOFILE")
+        env = dict(os.environ, XRAY_SERVER_MAX_HANDSHAKES=str(min(16384, count + 1024)))
+        with self.run(env), ExitStack() as held:
+            proxies = [held.enter_context(self.client(mode)) for mode in ("reality", "legacy", "tls")]
+            clients = [held.enter_context(connect(self.reality)) for _ in range(count)]
+            for proxy in proxies:
+                self.exchange(proxy, True, 32768)
+                self.datagrams(proxy)
+            for sock in clients:
+                sock.setblocking(False)
+                try:
+                    sock.recv(1)
+                except BlockingIOError:
+                    continue
+                raise AssertionError("pending socket was closed or sent unexpected data")
+        print("PASS TLS, REALITY, legacy and XUDP alongside", count, "pending starts", flush=True)
 
     @contextmanager
     def client(self, mode, user=None, flow=VISION, sid=None, idle=None, port_override=None, transport=None,
@@ -1088,16 +1109,22 @@ def main():
     parser.add_argument("--reference", type=Path, default=os.environ.get("XRAY_REFERENCE", "xray"))
     parser.add_argument("--stress", type=int, default=0, help="extra transfers per transport, 12 workers")
     parser.add_argument("--sdk", action="store_true", help="test the pinned Remnawave SDK")
+    parser.add_argument("--pending", type=int, default=0, help="test 1025..16383 pending local connections")
     args = parser.parse_args()
     os.umask(0o077)
     nofile(args.binary)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         lab = Lab(Path(tmp), args, stack)
         try:
+            if args.pending:
+                lab.pending(args.pending)
             with lab.run():
                 if args.sdk:
                     lab.dynamic()
                 lab.suite()
+                if args.sdk:
+                    lab.sdk("events")
+                    print("PASS read-only aggregate service counters outside user accounting", flush=True)
             lab.legacy_ip()
             lab.managed()
             lab.renew()

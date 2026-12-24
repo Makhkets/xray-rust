@@ -312,6 +312,16 @@ impl StatsService for Management {
         req: Request<s::QueryStatsRequest>,
     ) -> Reply<s::QueryStatsResponse> {
         let req = req.into_inner();
+        // Keep service counters outside normal accounting, wildcard queries,
+        // the secondary process and all read-and-reset operations.
+        if req.pattern == crate::events::PREFIX {
+            if req.reset {
+                return Err(Status::invalid_argument("service counters are read-only"));
+            }
+            return Ok(Response::new(s::QueryStatsResponse {
+                stat: self.meters.events.snapshot(),
+            }));
+        }
         let local = || self.meters.query(&req.pattern, req.reset, false);
         let stat = if let Some(peer) = &self.peer {
             let other = peer

@@ -17,6 +17,7 @@ pub mod router {
 }
 
 mod egress;
+mod events;
 mod fallback;
 mod http2;
 mod linux;

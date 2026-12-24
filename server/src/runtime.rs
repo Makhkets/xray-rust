@@ -1,6 +1,7 @@
 //! Prepare the complete profile before accepting any connections.
 use crate::api::{self, Management, Services};
 use crate::config::{Inbound, Profile};
+use crate::events::Event;
 use crate::http2;
 use crate::registry::{Meters, Users};
 use crate::relay::{Session, Stream};
@@ -65,6 +66,7 @@ pub struct Server {
 struct Capacity {
     sessions: usize,
     local_tls: usize,
+    handshakes: usize,
 }
 
 pub(crate) fn report_limits() -> Result<()> {
@@ -100,10 +102,16 @@ impl Capacity {
     fn read() -> Result<Self> {
         let sessions = std::env::var_os("XRAY_SERVER_MAX_SESSIONS");
         let local = std::env::var_os("XRAY_SERVER_LOCAL_TLS_SESSIONS");
+        let pending = std::env::var_os("XRAY_SERVER_MAX_HANDSHAKES");
         let floor = std::env::var_os("XRAY_SERVER_NOFILE_SOFT");
         let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
         let target = Self::nofile_floor(floor.as_deref(), soft, hard)?;
-        let capacity = Self::checked(sessions.as_deref(), local.as_deref(), target)?;
+        let capacity = Self::checked(
+            sessions.as_deref(),
+            local.as_deref(),
+            pending.as_deref(),
+            target,
+        )?;
         if target > soft {
             setrlimit(Resource::RLIMIT_NOFILE, target, hard)
                 .context("cannot raise the server soft file limit")?;
@@ -117,6 +125,7 @@ impl Capacity {
     fn checked(
         sessions: Option<&std::ffi::OsStr>,
         local_tls: Option<&std::ffi::OsStr>,
+        handshakes: Option<&std::ffi::OsStr>,
         nofile: u64,
     ) -> Result<Self> {
         fn limit(raw: Option<&std::ffi::OsStr>, default: usize, max: usize) -> Result<usize> {
@@ -133,12 +142,19 @@ impl Capacity {
         }
         let sessions = limit(sessions, 32768, 196608)?;
         let local_tls = limit(local_tls, 256, sessions.min(65536))?;
-        if (sessions > 32768 || local_tls > 256) && nofile < 4 * sessions as u64 + 2048 {
+        // Slow first flights share the accept budget with new requests.
+        // Allow a host operator to size this independently without removing
+        // the overall connection cap or changing handshake timeouts.
+        let handshakes = limit(handshakes, 1024, 16384)?;
+        if (sessions > 32768 || local_tls > 256 || handshakes > 1024)
+            && nofile < 4 * sessions as u64 + 2048
+        {
             bail!("file descriptor limit too low for the requested capacity")
         }
         Ok(Self {
             sessions,
             local_tls,
+            handshakes,
         })
     }
 }
@@ -258,17 +274,18 @@ impl Listener {
             peer
         };
         stream.set_nodelay(true)?;
-        let stream = match timeout_at(until, self.security.accept(stream)).await?? {
-            Accepted::Legacy {
-                socket,
-                target,
-                prefix,
-            } => {
-                drop(permit);
-                return state.legacy(socket, &target, peer, &prefix).await;
-            }
-            Accepted::Secure(stream) => stream,
-        };
+        let stream =
+            match timeout_at(until, self.security.accept(stream, &state.meters.events)).await?? {
+                Accepted::Legacy {
+                    socket,
+                    target,
+                    prefix,
+                } => {
+                    drop(permit);
+                    return state.legacy(socket, &target, peer, &prefix).await;
+                }
+                Accepted::Secure(stream) => stream,
+            };
         let endpoints = Endpoints { local, peer };
         if let Some(ws) = &self.input.stream_settings.ws_settings {
             let _slot = state.websocket_slots.clone().try_acquire_owned()?;
@@ -331,6 +348,7 @@ impl Listener {
         drop(permit);
         match request {
             Request::Fallback(prefix) => {
+                state.meters.events.hit(Event::Fallback);
                 let Channel::Raw(mut stream) = channel else {
                     bail!("no VLESS fallback on HTTP transports")
                 };
@@ -351,6 +369,15 @@ impl Listener {
                 vision,
                 command,
             } => {
+                state.meters.events.hit(match self.security {
+                    Security::Tls(_) => Event::TlsUser,
+                    Security::Reality { .. } => Event::RealityUser,
+                });
+                state.meters.events.hit(match command {
+                    Command::Tcp(_) => Event::Tcp,
+                    Command::Udp(_) => Event::Udp,
+                    Command::Mux => Event::Mux,
+                });
                 let session = Session {
                     route_id: u16::from_be_bytes([wire_id[6], wire_id[7]]),
                     hooks: state.hooks.as_deref(),
@@ -418,8 +445,15 @@ impl Listener {
                         Err(err) if matches!(err.kind(),std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::ConnectionReset)=>continue,
                         Err(err)=>return Err(err.into()),
                     };
-                    let Ok(session)=state.sessions.clone().try_acquire_owned() else{continue};
+                    let Ok(session)=state.sessions.clone().try_acquire_owned() else{
+                        state.meters.events.hit(Event::SessionFull);
+                        continue
+                    };
+                    if state.handshakes.available_permits() == 0 {
+                        state.meters.events.hit(Event::HandshakeWait);
+                    }
                     let Some(handshake)=handshake_slot(&state.handshakes, &stop).await else{break};
+                    state.meters.events.hit(Event::HandshakeStart);
                     let input=self.clone();
                     let state=state.clone();
                     tasks.spawn(async move{
@@ -538,7 +572,7 @@ impl Server {
             http_bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             websocket_slots: Arc::new(Semaphore::new(crate::websocket::MAX_CONNECTIONS)),
             sessions: Arc::new(Semaphore::new(self.capacity.sessions)),
-            handshakes: Arc::new(Semaphore::new(1024)),
+            handshakes: Arc::new(Semaphore::new(self.capacity.handshakes)),
             separate_tls: Arc::new(Semaphore::new(256)),
             local_tls: Arc::new(Semaphore::new(self.capacity.local_tls)),
             peers: Default::default(),
@@ -639,16 +673,29 @@ mod tests {
 
     #[test]
     fn capacity_is_opt_in_bounded_and_checked_before_startup() {
-        let d = Capacity::checked(None, None, 1024).unwrap();
+        let d = Capacity::checked(None, None, None, 1024).unwrap();
+        assert_eq!(d.handshakes, 1024);
         assert_eq!((d.sessions, d.local_tls), (32768, 256));
         let big = Some(std::ffi::OsStr::new("196608"));
         let local = Some(std::ffi::OsStr::new("32768"));
-        assert!(Capacity::checked(big, None, 524288).is_err());
-        assert!(Capacity::checked(None, local, 1024).is_err());
-        assert!(Capacity::checked(None, big, 1048576).is_err());
-        assert!(Capacity::checked(big, local, 1048576).is_ok());
+        assert!(Capacity::checked(big, None, None, 524288).is_err());
+        assert!(Capacity::checked(None, local, None, 1024).is_err());
+        assert!(Capacity::checked(None, big, None, 1048576).is_err());
+        assert!(Capacity::checked(big, local, None, 1048576).is_ok());
         for value in ["", "+32768", "0", "32767", "196609", "40960 ", "nan"] {
-            assert!(Capacity::checked(Some(value.as_ref()), None, u64::MAX).is_err());
+            assert!(Capacity::checked(Some(value.as_ref()), None, None, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_handshakes_are_bounded_and_need_enough_descriptors() {
+        let parse = |s: &str, fd| Capacity::checked(None, None, Some(s.as_ref()), fd);
+        assert_eq!(parse("1024", 1024).unwrap().handshakes, 1024);
+        assert_eq!(parse("8192", 133120).unwrap().handshakes, 8192);
+        assert_eq!(parse("16384", 524288).unwrap().handshakes, 16384);
+        assert!(parse("1025", 133119).is_err());
+        for value in ["", "0", "1023", "16385", "+8192", "8192 ", "NaN"] {
+            assert!(parse(value, 524288).is_err());
         }
     }
 

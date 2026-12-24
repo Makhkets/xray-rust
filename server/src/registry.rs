@@ -228,6 +228,7 @@ impl Meter {
 
 /// A lazy table only includes identities that actually carried traffic.
 pub struct Meters {
+    pub(crate) events: crate::events::Events,
     entries: RwLock<HashMap<String, Arc<Meter>>>,
     policy: Policy,
 }
@@ -235,6 +236,7 @@ pub struct Meters {
 impl Meters {
     pub fn new(policy: Policy) -> Self {
         Self {
+            events: Default::default(),
             entries: Default::default(),
             policy,
         }

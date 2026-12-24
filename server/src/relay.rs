@@ -1,4 +1,5 @@
 use crate::config::Inbound;
+use crate::events::Event;
 use crate::registry::{Meters, Outbound, Traffic, User};
 use anyhow::{bail, ensure, Result};
 use std::io;
@@ -125,7 +126,9 @@ impl Session<'_> {
         };
         let mut remote = timeout(self.engine.handshake_timeout(), async {
             let route = self.route(&target, &sniff).await?;
+            self.meters.events.hit(Event::TcpRoute);
             let io = self.engine.open_tcp(&route).await?;
+            self.meters.events.hit(Event::TcpOpen);
             let mut stream = Counted {
                 io,
                 traffic: &self.traffic,
@@ -139,7 +142,9 @@ impl Session<'_> {
         })
         .await??;
         drop(initial);
+        self.meters.events.hit(Event::TcpRelay);
         self.engine.relay(&mut client, &mut remote).await?;
+        self.meters.events.hit(Event::TcpDone);
         Ok(())
     }
 }

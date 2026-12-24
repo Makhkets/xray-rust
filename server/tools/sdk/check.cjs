@@ -114,6 +114,23 @@ async function check() {
         assert.equal(matches[0].downlink, id);
         await checkUsage(true, id);
         await checkUsage(false, 0);
+    } else if (op === 'events') {
+        const raw = api.stats.rawClient;
+        const pattern = 'server>>>events>>>';
+        const list = async () => (await raw.queryStats({pattern})).stat;
+        const stats = await list();
+        assert.ok(stats.every(row => /^server>>>events>>>[a-z._]+$/.test(row.name)));
+        const values = new Map(stats.map(row => [row.name.slice(pattern.length), row.value]));
+        assert.equal(values.size, stats.length);
+        for (const key of ['tls.start', 'tls.ready', 'reality.start', 'reality.ready',
+                            'reality.forwarded', 'vless.reality', 'vless.tls',
+                            'request.tcp', 'tcp.open', 'tcp.relay']) {
+            assert.ok(values.get(key) > 0, 'missing event ' + key);
+        }
+        await assert.rejects(raw.queryStats({pattern, reset: true}), /INVALID_ARGUMENT/);
+        const all = await raw.queryStats({pattern: ''});
+        assert.ok(all.stat.every(row => !row.name.startsWith(pattern)));
+        assert.ok((await list()).every(row => row.value >= values.get(row.name.slice(pattern.length))));
     } else if (op === 'stats') {
         const name = 'user>>>' + username + '>>>online';
         const raw = api.stats.rawClient;

@@ -1,5 +1,6 @@
 //! Transport configuration. rustls and shoes own the record protocols.
 use crate::config::{Reality, Stream, Tls};
+use crate::events::{Event, Events};
 use crate::fallback::Plan;
 use crate::wire_io::{read_first, Carrier, Record};
 use anyhow::{ensure, Context, Result};
@@ -292,23 +293,33 @@ impl Security {
         }
         Ok(())
     }
-    pub async fn accept(&self, mut socket: TcpStream) -> Result<Accepted> {
+    pub async fn accept(&self, mut socket: TcpStream, events: &Events) -> Result<Accepted> {
         let record = match self {
-            Self::Tls(cfg) => Record::Tls(Box::new(ServerConnection::new(cfg.load_full())?)),
+            Self::Tls(cfg) => {
+                events.hit(Event::TlsStart);
+                Record::Tls(Box::new(ServerConnection::new(cfg.load_full())?))
+            }
             Self::Reality {
                 template,
                 names,
                 target,
             } => {
+                events.hit(Event::RealityStart);
                 let first = read_first(&mut socket).await?;
                 let hello = hello_name(first.record());
                 let auth = hello.as_ref().and_then(|(host, offers_h2)| {
+                    events.hit(Event::RealityHello);
+                    if host.is_empty() {
+                        events.hit(Event::EmptyName);
+                    }
                     if template.h2 && !*offers_h2 {
                         return None;
                     }
                     if !names.iter().any(|name| name.eq_ignore_ascii_case(host)) {
+                        events.hit(Event::UnknownName);
                         return None;
                     }
+                    events.hit(Event::Eligible);
                     let mut cfg = template.clone();
                     if !host.is_empty() {
                         cfg.dest = NetLocation::new(Address::Hostname(host.clone()), target.port());
@@ -319,6 +330,7 @@ impl Security {
                 });
                 let Some(mut conn) = auth else {
                     target.check_name(hello.as_ref().map(|(name, _)| name.as_str()), names)?;
+                    events.hit(Event::Legacy);
                     return Ok(Accepted::Legacy {
                         socket,
                         target: target.clone(),
@@ -329,6 +341,11 @@ impl Security {
                 Record::Reality(Box::new(conn))
             }
         };
-        Ok(Accepted::Secure(Carrier::handshake(socket, record).await?))
+        let carrier = Carrier::handshake(socket, record).await?;
+        events.hit(match self {
+            Self::Reality { .. } => Event::RealityReady,
+            Self::Tls(_) => Event::TlsReady,
+        });
+        Ok(Accepted::Secure(carrier))
     }
 }
