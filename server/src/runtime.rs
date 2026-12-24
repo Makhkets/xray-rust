@@ -47,6 +47,7 @@ struct Listener {
 }
 
 pub struct Server {
+    egress: xray_core_rs::server_adapter::Egress,
     filters: xray_core_rs::server_adapter::RouteFilters,
     hooks: crate::webhook::Plan,
     core: Core,
@@ -67,6 +68,7 @@ struct State {
     http_bytes: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
+    separate_tls: Arc<Semaphore>,
     peers: Peers,
     test_loopback: bool,
 }
@@ -87,11 +89,20 @@ impl Drop for Forward<'_> {
 impl State {
     async fn legacy(
         &self,
-        mut socket: TcpStream,
-        target: SocketAddr,
+        socket: TcpStream,
+        plan: &crate::fallback::Plan,
         peer: SocketAddr,
         prefix: &[u8],
     ) -> Result<()> {
+        let Some(target) = plan.paired() else {
+            let _slot = self.separate_tls.clone().try_acquire_owned()?;
+            if let Some(site) = plan.site() {
+                let service = site.connect(peer, socket.local_addr()?).await?;
+                return plan.relay(&self.engine, socket, service, prefix).await;
+            }
+            let service = plan.connect().await?;
+            return plan.relay(&self.engine, socket, service, prefix).await;
+        };
         let outbound = if target.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -104,11 +115,9 @@ impl State {
             peers: &self.peers,
             pair,
         };
-        let mut local = timeout(Duration::from_secs(3), outbound.connect(target)).await??;
+        let local = timeout(Duration::from_secs(3), outbound.connect(target)).await??;
         local.set_nodelay(true)?;
-        local.write_all(prefix).await?;
-        self.engine.relay(&mut socket, &mut local).await?;
-        Ok(())
+        plan.relay(&self.engine, socket, local, prefix).await
     }
 }
 
@@ -129,13 +138,15 @@ impl Listener {
     async fn handle(
         self: Arc<Self>,
         state: Arc<State>,
-        stream: TcpStream,
+        mut stream: TcpStream,
         peer: SocketAddr,
         permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let until = tokio::time::Instant::now() + state.engine.handshake_timeout();
         let local = stream.local_addr()?;
-        let peer = if peer.ip().is_loopback() {
+        let peer = if self.input.stream_settings.sockopt.accept_proxy_protocol {
+            timeout_at(until, crate::proxy_header::read(&mut stream, peer)).await??
+        } else if peer.ip().is_loopback() {
             state
                 .peers
                 .lock()
@@ -153,7 +164,7 @@ impl Listener {
                 prefix,
             } => {
                 drop(permit);
-                return state.legacy(socket, target, peer, &prefix).await;
+                return state.legacy(socket, &target, peer, &prefix).await;
             }
             Accepted::Secure(stream) => stream,
         };
@@ -342,6 +353,7 @@ impl Server {
         let core =
             Core::new(profile.core).map_err(|_| anyhow!("invalid upstream core configuration"))?;
         Ok(Self {
+            egress: profile.egress,
             filters: profile.filters,
             core,
             listeners,
@@ -354,6 +366,7 @@ impl Server {
     }
 
     pub async fn run(mut self, stop: CancellationToken) -> Result<()> {
+        crate::egress::check_sources(&self.egress, self.test_loopback)?;
         let started = Instant::now();
         let mut users = BTreeMap::new();
         let mut sockets = Vec::new();
@@ -375,7 +388,7 @@ impl Server {
             .transpose()?;
         let engine = Arc::new(
             self.core
-                .start_for_server(self.hooks.enabled(), self.filters)
+                .start_for_server(self.hooks.enabled(), self.filters, self.egress)
                 .await
                 .map_err(|_| anyhow!("start upstream runtime"))?,
         );
@@ -388,6 +401,7 @@ impl Server {
             http_bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             sessions: Arc::new(Semaphore::new(32768)),
             handshakes: Arc::new(Semaphore::new(1024)),
+            separate_tls: Arc::new(Semaphore::new(256)),
             peers: Default::default(),
             test_loopback: self.test_loopback,
         });

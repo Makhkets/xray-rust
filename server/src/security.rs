@@ -1,5 +1,6 @@
 //! Transport configuration. rustls and shoes own the record protocols.
 use crate::config::{Reality, Stream, Tls};
+use crate::fallback::Plan;
 use crate::wire_io::{read_first, Carrier, Record};
 use anyhow::{ensure, Context, Result};
 use arc_swap::ArcSwap;
@@ -11,7 +12,6 @@ use rustls::{
     ServerConfig, ServerConnection,
 };
 use shoes_reality::{Address, NetLocation, RealityServerConfig, RealityServerConnection};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
@@ -20,7 +20,7 @@ pub enum Security {
     Reality {
         template: RealityServerConfig,
         names: Vec<String>,
-        target: SocketAddr,
+        target: Arc<Plan>,
     },
 }
 
@@ -28,7 +28,7 @@ pub enum Accepted {
     Secure(Carrier),
     Legacy {
         socket: TcpStream,
-        target: SocketAddr,
+        target: Arc<Plan>,
         prefix: Vec<u8>,
     },
 }
@@ -162,8 +162,8 @@ fn load_tls(cfg: &Tls, h2: bool) -> Result<Arc<ServerConfig>> {
 
 fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     // Existing mixed profiles may also list legacy IP literals and an
-    // empty string. Neither is a DNS SNI or a wildcard. Unnamed clients
-    // follow the local TLS path, never the REALITY admission path.
+    // empty string. Neither is a DNS SNI or a wildcard. An exclusively
+    // unnamed legacy listener needs explicit local site authorization.
     let mut names = Vec::new();
     for host in &cfg.server_names {
         if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
@@ -178,7 +178,20 @@ fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
         );
         names.push(host.to_owned());
     }
-    ensure!(!names.is_empty(), "explicit REALITY DNS names required");
+    let target = cfg.plan.clone().context("missing checked REALITY target")?;
+    let certificate_name = if let Some(name) = target.site().and_then(|s| s.legacy_name.as_ref()) {
+        ensure!(
+            names.is_empty() && !h2,
+            "legacy site expects a single unnamed RAW listener"
+        );
+        names.push(String::new());
+        name.clone()
+    } else {
+        names
+            .first()
+            .context("explicit REALITY DNS names required")?
+            .clone()
+    };
     let private_key = shoes_reality::decode_private_key(&cfg.private_key)
         .map_err(|_| anyhow::anyhow!("invalid REALITY key"))?;
     ensure!(private_key != [0; 32], "empty REALITY key");
@@ -198,7 +211,7 @@ fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     let template = RealityServerConfig {
         private_key,
         short_ids,
-        dest: NetLocation::new(Address::Hostname(names[0].clone()), cfg.target.port()),
+        dest: NetLocation::new(Address::Hostname(certificate_name), target.port()),
         max_time_diff: (cfg.max_time_diff > 0).then_some(cfg.max_time_diff),
         min_client_version: None,
         max_client_version: None,
@@ -208,7 +221,7 @@ fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     Ok(Security::Reality {
         template,
         names,
-        target: cfg.target,
+        target,
     })
 }
 
@@ -225,7 +238,10 @@ fn hello_name(bytes: &[u8]) -> Option<(String, bool)> {
             let offers_h2 = parsed
                 .alpn()
                 .is_some_and(|mut names| names.any(|name| name == b"h2"));
-            return Some((parsed.server_name()?.to_owned(), offers_h2));
+            return Some((
+                parsed.server_name().unwrap_or_default().to_owned(),
+                offers_h2,
+            ));
         }
     }
     None
@@ -264,23 +280,27 @@ impl Security {
                 target,
             } => {
                 let prefix = read_first(&mut socket).await?;
-                let auth = hello_name(&prefix).and_then(|(host, offers_h2)| {
-                    if template.h2 && !offers_h2 {
+                let hello = hello_name(&prefix);
+                let auth = hello.as_ref().and_then(|(host, offers_h2)| {
+                    if template.h2 && !*offers_h2 {
                         return None;
                     }
-                    if !names.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
+                    if !names.iter().any(|name| name.eq_ignore_ascii_case(host)) {
                         return None;
                     }
                     let mut cfg = template.clone();
-                    cfg.dest = NetLocation::new(Address::Hostname(host), target.port());
+                    if !host.is_empty() {
+                        cfg.dest = NetLocation::new(Address::Hostname(host.clone()), target.port());
+                    }
                     let mut conn = RealityServerConnection::new(cfg).ok()?;
                     conn.validate_client_hello(&prefix).ok()?;
                     Some(conn)
                 });
                 let Some(mut conn) = auth else {
+                    target.check_name(hello.as_ref().map(|(name, _)| name.as_str()), names)?;
                     return Ok(Accepted::Legacy {
                         socket,
-                        target: *target,
+                        target: target.clone(),
                         prefix,
                     });
                 };

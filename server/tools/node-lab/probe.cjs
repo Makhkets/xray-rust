@@ -235,8 +235,18 @@ async function transfer(user, reality, legacy = false, web = null) {
     }
 }
 
-async function start(custom, dual = false, checksumMismatch = false) {
+async function start(custom, dual = false, checksumMismatch = false, separate = false) {
     const params = startParams(custom, dual);
+    if (separate) {
+        const inbound = params.xrayConfig.inbounds[1];
+        inbound.streamSettings.sockopt = {tcpFastOpen: true, tcpUserTimeout: 30000};
+        const limit = {afterBytes: 16384, bytesPerSec: 4096, burstBytesPerSec: 8192};
+        Object.assign(inbound.streamSettings.realitySettings, {
+            limitFallbackUpload: limit, limitFallbackDownload: limit,
+        });
+        params.xrayConfig.inbounds = [inbound];
+        params.internals.hashes.inbounds = params.internals.hashes.inbounds.filter(i => i.tag === inbound.tag);
+    }
     if (checksumMismatch) params.xrayConfig.geodata.core = {...core, sha256: '0'.repeat(64)};
     const value = await request('xray/start', params);
     if (!value.isStarted) throw new Error('node could not start core');
@@ -324,6 +334,28 @@ async function main() {
             await transfer(id, true, false, web);
             console.log('PASS managed', transport, 'and RAW listeners together');
         }
+        await start(!mounted, true, false, true);
+        const site = https.createServer({cert, key}, (_, res) => res.end('independent TLS'));
+        site.listen(tlsPort, local);
+        await once(site, 'listening');
+        try {
+            await transfer(id, true);
+            await new Promise((resolve, reject) => {
+                const req = https.get({host: local, port: realityPort, servername: 'server.example',
+                    ca, timeout: 5000, agent: false}, res => {
+                    let body = '';
+                    res.on('data', data => { body += data; });
+                    res.on('error', reject);
+                    res.on('end', () => body === 'independent TLS' ? resolve() : reject(new Error('TLS payload')));
+                });
+                req.on('error', reject);
+                req.on('timeout', () => req.destroy(new Error('independent TLS timeout')));
+            });
+        } finally {
+            site.close();
+            await once(site, 'close');
+        }
+        console.log('PASS approved independent TLS origin under node supervision');
         await start(false);
         await transfer(id, false);
         assert.equal(downloads, mounted ? 0 : 2);

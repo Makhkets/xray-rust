@@ -35,7 +35,7 @@ pub struct Session<'a> {
 
 // Defense in depth for direct connections, including IPs returned by DNS.
 // Also check mapped IPv4 and never grant private access to a fallback route.
-fn allowed(ip: IpAddr, test_loopback: bool) -> bool {
+pub(crate) fn allowed(ip: IpAddr, test_loopback: bool) -> bool {
     let ip = ip.to_canonical();
     if ip.is_loopback() {
         return test_loopback;

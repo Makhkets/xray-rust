@@ -5,7 +5,8 @@ use super::{
     outbound, sniffing, Core, CoreError, DnsResolver, OutboundNodeId, OutboundNodeKind,
     OutboundRouter, OutboundSelectionOverlay, TransportDialer,
 };
-use std::net::SocketAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use xray_config::{ContentAttributes, InboundSniffingConfig, RouteContext};
 use xray_routing::{Target, TargetAddr};
@@ -14,7 +15,14 @@ use xray_transport::BoxedTransportStream;
 /// Ordered interval starts mapped to the original rules excluded there.
 pub type RouteFilters = std::collections::BTreeMap<u16, Vec<usize>>;
 
+#[derive(Default)]
+pub struct Egress {
+    pub sources: BTreeMap<String, IpAddr>,
+    pub reenter: BTreeMap<String, (String, u16)>,
+}
+
 pub struct Engine {
+    sources: BTreeMap<String, IpAddr>,
     rules: outbound::server_outbound_adapter::RuleTable,
     policy: super::policy::EffectivePolicy,
     router: Arc<OutboundRouter>,
@@ -30,6 +38,7 @@ impl Core {
         &mut self,
         notifications: bool,
         filters: RouteFilters,
+        egress: Egress,
     ) -> Result<Engine, CoreError> {
         if !self.config.inbounds.is_empty() {
             return Err(CoreError::UnsupportedOutboundNetwork);
@@ -41,10 +50,12 @@ impl Core {
             .ok_or(CoreError::AlreadyStopped)?
             .probe_dns;
         Ok(Engine {
+            sources: egress.sources,
             rules: outbound::server_outbound_adapter::RuleTable::new(
                 &self.outbound_router,
                 notifications,
                 filters,
+                egress.reenter,
             ),
             policy: super::policy::effective_policy_for_level(&self.config, Some(0)),
             router: self.outbound_router.clone(),
@@ -142,7 +153,7 @@ impl Engine {
             attributes: sniff.attributes.as_ref().or(ctx.attributes),
             ..*ctx
         };
-        let (id, rule_index) = self
+        let (id, rule_index, port) = self
             .rules
             .select(
                 &self.router,
@@ -158,12 +169,14 @@ impl Engine {
             .graph()
             .node(id)
             .ok_or(CoreError::NoSupportedOutbound)?;
+        let mut target = target.clone();
+        target.port = port;
         Ok(Route {
             node: id,
             rule_index,
             kind: node.kind(),
             tag: node.tag().unwrap_or_default().into(),
-            target: target.clone(),
+            target,
         })
     }
 
@@ -176,7 +189,13 @@ impl Engine {
         if outbound.redirect(target).is_some() {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
-        let strategy = if target.network == xray_routing::Network::Udp {
+        let strategy = if let Some(ip) = self.sources.get(&route.tag) {
+            if ip.is_ipv4() {
+                xray_config::DomainStrategy::ForceIpv4
+            } else {
+                xray_config::DomainStrategy::ForceIpv6
+            }
+        } else if target.network == xray_routing::Network::Udp {
             outbound.udp_domain_strategy(target)
         } else {
             outbound.domain_strategy()
@@ -193,6 +212,7 @@ impl Engine {
         let result = DatagramSession::open(
             outbound,
             route.target.clone(),
+            self.sources.get(&route.tag).copied(),
             self.dns.as_ref(),
             self.bootstrap.as_ref(),
             self.dialer.as_ref(),
@@ -206,6 +226,28 @@ impl Engine {
 
     pub async fn open_tcp(&self, route: &Route) -> Result<BoxedTransportStream, CoreError> {
         let outbound = self.router.factory().cached_tcp_outbound(route.node)?;
+        if let Some(&ip) = self.sources.get(&route.tag) {
+            let (outbound::TcpOutbound::Freedom(f), TargetAddr::Ip(peer)) =
+                (&outbound, &route.target.addr)
+            else {
+                return Err(CoreError::UnsupportedOutboundNetwork);
+            };
+            let peer = SocketAddr::new(*peer, route.target.port);
+            if peer.is_ipv4() != ip.is_ipv4()
+                || outbound::final_rules::blocks(f.final_rules(), xray_config::Network::Tcp, peer)
+            {
+                return Err(CoreError::UnsupportedOutboundNetwork);
+            }
+            let socket = if ip.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            socket.bind(SocketAddr::new(ip, 0))?;
+            let stream = socket.connect(peer).await?;
+            stream.set_nodelay(true)?;
+            return Ok(Box::new(stream));
+        }
         let result = outbound::open_tcp_stream_with_resolvers_and_dialer(
             &outbound,
             &route.target,

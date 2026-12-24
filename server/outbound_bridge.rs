@@ -18,6 +18,7 @@ impl DatagramSession {
     pub(crate) async fn open(
         outbound: UdpOutbound,
         target: Target,
+        source: Option<std::net::IpAddr>,
         dns: &dyn DnsResolver,
         bootstrap: &dyn DnsResolver,
         dialer: &TransportDialer,
@@ -38,9 +39,18 @@ impl DatagramSession {
                 {
                     return Err(CoreError::UnsupportedOutboundNetwork);
                 }
+                let bind = source.unwrap_or_else(|| {
+                    if ip.is_ipv4() {
+                        std::net::Ipv4Addr::UNSPECIFIED.into()
+                    } else {
+                        std::net::Ipv6Addr::UNSPECIFIED.into()
+                    }
+                });
+                if bind.is_ipv4() != ip.is_ipv4() {
+                    return Err(CoreError::UnsupportedOutboundNetwork);
+                }
                 let socket =
-                    tokio::net::UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-                        .await?;
+                    tokio::net::UdpSocket::bind(std::net::SocketAddr::new(bind, 0)).await?;
                 socket.connect(peer).await?;
                 DatagramIo::Connected(socket)
             }
@@ -181,6 +191,7 @@ impl Views {
     }
 }
 pub(crate) struct RuleTable {
+    reenter: std::collections::BTreeMap<String, (String, u16)>,
     snapshot: RwLock<Views>,
     notifications: bool,
     filters: crate::server_adapter::RouteFilters,
@@ -191,10 +202,12 @@ impl RuleTable {
         router: &OutboundRouter,
         notifications: bool,
         filters: crate::server_adapter::RouteFilters,
+        reenter: std::collections::BTreeMap<String, (String, u16)>,
     ) -> Self {
         let policy = router.routing_policy_state();
         let ids = (0..policy.routing.rules.len()).collect();
         Self {
+            reenter,
             snapshot: RwLock::new(Views::build(router, policy, ids, &filters)),
             notifications,
             filters,
@@ -224,8 +237,56 @@ impl RuleTable {
         dial: &Target,
         resolver: &dyn DnsResolver,
         code: u16,
-    ) -> Result<(OutboundNodeId, Option<usize>), CoreError> {
+    ) -> Result<(OutboundNodeId, Option<usize>, u16), CoreError> {
         let snapshot = self.snapshot.read().expect("rule table").at(code);
+        let (mut id, index) = self
+            .select_one(router, ctx, routed, dial, resolver, &snapshot)
+            .await?;
+        let mut port = dial.port;
+        if !self.reenter.is_empty() {
+            // Re-evaluate the rewritten TCP destination using the same
+            // policy revision and route label, retaining user and source.
+            for hop in 0..=super::MAX_LOOPBACK_HOPS {
+                let node = router
+                    .graph()
+                    .node(id)
+                    .ok_or(CoreError::NoSupportedOutbound)?;
+                let Some((inbound, next)) = node.tag().and_then(|tag| self.reenter.get(tag)) else {
+                    break;
+                };
+                if dial.network != xray_routing::Network::Tcp {
+                    return Err(CoreError::UnsupportedOutboundNetwork);
+                }
+                if hop == super::MAX_LOOPBACK_HOPS {
+                    return Err(CoreError::LoopbackChainTooLong(hop));
+                }
+                let again = RouteContext {
+                    inbound_tag: Some(inbound),
+                    protocol: None,
+                    attributes: None,
+                    ..*ctx
+                };
+                let mut target = dial.clone();
+                port = *next;
+                target.port = port;
+                id = self
+                    .select_one(router, &again, &target, &target, resolver, &snapshot)
+                    .await?
+                    .0;
+            }
+        }
+        Ok((id, index, port))
+    }
+
+    async fn select_one(
+        &self,
+        router: &OutboundRouter,
+        ctx: &RouteContext<'_>,
+        routed: &Target,
+        dial: &Target,
+        resolver: &dyn DnsResolver,
+        snapshot: &Snapshot,
+    ) -> Result<(OutboundNodeId, Option<usize>), CoreError> {
         if !self.notifications {
             return Ok((
                 router

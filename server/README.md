@@ -10,6 +10,12 @@ outbound streams, probes and connection timeouts. The feature-gated adapters
 in this directory are the only code compiled inside the client core. The
 server workspace and its dependency lock are independent.
 
+Release 0.1.0 uses in-process TLS targets only. Version 0.1.1 adds
+opt-in separate TLS services, local PROXY listeners, TCP Fast Open,
+source binding for direct connections and port-only re-dispatch. Upgrading
+the source tree does not replace a running executable. Match each
+binary to the documentation from its own tag.
+
 ## Build and test
 
 Run from the root of the fork on Linux. Use the Rust toolchain pinned in
@@ -63,6 +69,21 @@ the server checks the namespace's available list and tries the socket
 option in <code>run -test</code>. Missing or disallowed algorithms fail
 before binding. Keepalive durations are in seconds. Outbound options use
 the original Rust core. TCP congestion control does not set UDP policy.
+
+An optional listener <code>tcpFastOpen</code> accepts a boolean or queue
+length. True requests 256, false and -1 request zero. The kernel
+and network namespace determine whether a peer actually uses TFO.
+The [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html)
+are applied without changing sysctls.
+
+Use <code>acceptProxyProtocol: true</code> exclusively behind a trusted
+local TCP proxy. The listener must bind to loopback and every accepted
+connection must start with an address header. The supported subset of
+the [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+is v1 and v2 TCP4 or TCP6 with no TLVs. UNKNOWN, LOCAL, truncated frames
+and invalid addresses are rejected. The original source is used for
+routing and accounting. Isolate that listener from untrusted local
+processes, which could otherwise supply their own headers.
 
 The [XanMod guest lab](tools/xanmod-lab/README.md) boots pinned LTS and
 mainline kernels without installing them on the host. It checks TCP
@@ -138,7 +159,7 @@ A shared profile can change multiple nodes at once.
 | Inbound | VLESS v0, UUID, level 0, decryption none, TCP/RAW over TLS or REALITY, optional xtls-rprx-vision |
 | HTTP/2 | VLESS without Vision over gRPC Tun and TunMulti, XHTTP stream-one and the default REALITY auto client with no split download settings |
 | TLS | Multiple PEM file or inline key pairs, SNI selection, optional strict SAN checking, ALPN and local fallbacks, one-minute or SIGHUP reload |
-| REALITY | Explicit SNI list and short IDs, X25519, mandatory loopback TLS target on the same node, legacy TLS client compatibility |
+| REALITY | Explicit SNI list and short IDs, X25519, local TLS target and opt-in dedicated TLS services |
 | Data | TCP, native UDP and UDP-only XUDP associations with bounded destinations. Direct connections reject nonpublic addresses |
 | Routing | Native client router and balancers, ordered vlessRoute filters, per-user rules, sniffing and local rule removal |
 | Control | Node config via HTTP on an abstract Unix socket, local Xray gRPC user updates, online and traffic counters, system health, routing queries, local rule notifications and blocker removal |
@@ -147,6 +168,77 @@ A shared profile can change multiple nodes at once.
 Local traffic tests require an explicit <code>--test-loopback</code> flag. It
 requires all listeners to be local and is rejected with a managed config
 source. It is never a deployment option.
+
+## Separate TLS services
+
+The default REALITY target is an explicit loopback RAW TLS inbound of
+the same process. This supports existing TLS users on the same public
+port, including original peer attribution. It needs no additional
+configuration. Use a valid local certificate and explicit DNS name.
+
+Sites managed by a different service require an independent opt-in on
+the host. Set <code>XRAY_SERVER_REALITY_TARGETS</code> in the server
+process environment to a JSON array containing only the exact approved
+target strings. For example, an isolated Compose service can declare
+<code>XRAY_SERVER_REALITY_TARGETS: '["127.0.0.1:16443"]'</code>. Set this
+on the node service itself, outside the downloaded profile, then verify
+the managed process received it. A changed Compose environment requires
+recreating that service. Never grant a list of arbitrary user destinations.
+Without an exact match the server rejects the profile before listening.
+
+* Standalone TCP sites may listen on 127.0.0.1 or ::1 on 443 or 16443,
+  or a fixed private RFC 1918 IPv4 address on 443. Only designate a
+  dedicated TLS site, never a service that grants trust to the proxy IP.
+* DNS targets require an explicit name on port 443, also present in
+  serverNames. Only a client offering that same SNI can reach the site.
+  Resolution rejects empty, mixed private/public and local answers.
+  Connections use the validated addresses directly.
+* For a local Unix TLS site use an absolute canonical .sock path and
+  xver 1. The dedicated origin receives a PROXY v1 address header.
+  Mount only the intended site socket or protected site directory.
+  The directory must be protected against group and world writes and its
+  owner and the socket owner must be root or the server UID. The socket
+  peer UID must match the file owner. Use an application-specific
+  socket and never authorize a management or container runtime socket.
+* Some legacy RAW listeners have a serverNames array containing only
+  one empty string. This is accepted exclusively for approved Unix TLS
+  sites with an explicit host variable
+  <code>XRAY_SERVER_LEGACY_CERT_NAME</code> containing the site's DNS
+  name. Only an absent SNI matches this legacy input. A named client
+  cannot use it, and an empty element in a mixed list grants no access.
+  Keep named listeners for all new connections. The same REALITY library
+  validates the client in both cases.
+
+Separate sites are limited to 256 simultaneous fallback connections.
+Optional <code>limitFallbackUpload</code> and
+<code>limitFallbackDownload</code> set independent per-connection byte
+budgets. The first afterBytes pass freely, then bytesPerSec controls
+the refill rate and burstBytesPerSec sets the bucket capacity, at
+least one second of traffic. Both directions count the forwarded TLS
+records. The rate settings apply only to fallback traffic.
+
+## Server-specific outbound options
+
+Give each of the following outbound and loopback entries a unique tag
+without leading or trailing whitespace. The server rejects ambiguous
+bindings before it loads the routing table.
+
+* A tagged, plain freedom outbound can specify one literal, assigned IP
+  in sendThrough. Use this only in direct and blackhole profiles without
+  custom DNS, detours or extra socket options. Both TCP and UDP bind to
+  the address. Resolution is constrained to its family. The server
+  checks the local interfaces at startup and keeps finalRules in force.
+  A missing source or failed bind never falls back to another address.
+* A non-default freedom outbound with a port-only redirect such as
+  <code>:443</code> can point its sockopt.dialerProxy to a tagged loopback
+  outbound. For TCP, the server re-evaluates the new port using the
+  loopback inboundTag and the same routing policy revision. It caps
+  repeated redirects at eight hops. Other redirect shapes and UDP on
+  this path are rejected.
+
+Neither of these specialized outbounds can be used as a dialer for
+another transport or as a probe subject. The normal client parser and
+client dialers remain unchanged.
 
 ## Load and routing checks
 
@@ -209,7 +301,7 @@ python3 server/tools/egress.py --public-https --binary "$bin"
 This is a candidate for isolated integration tests. A successful config check
 alone does not demonstrate feature parity or production reliability. VLESS
 encryption, reverse mode, general TCP Mux, WebSocket and QUIC listeners,
-public fallback destinations, PROXY headers and dynamic creation of
+arbitrary fallback destinations, public PROXY listeners and dynamic creation of
 listeners are outside this package. The HTTP/2 adapter bounds gRPC
 messages at 256 KiB and accepts simple service and method paths.
 It handles bidirectional XHTTP on one HTTP/2 POST. Split uploads,

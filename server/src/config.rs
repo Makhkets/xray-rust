@@ -59,7 +59,13 @@ pub struct Certificate {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Reality {
     #[serde(alias = "dest")]
-    pub target: SocketAddr,
+    pub target: String,
+    #[serde(skip)]
+    pub(crate) plan: Option<std::sync::Arc<crate::fallback::Plan>>,
+    #[serde(default)]
+    pub limit_fallback_upload: crate::pacing::Limit,
+    #[serde(default)]
+    pub limit_fallback_download: crate::pacing::Limit,
     pub private_key: String,
     pub server_names: Vec<String>,
     pub short_ids: Vec<String>,
@@ -78,12 +84,23 @@ pub struct Reality {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ListenOptions {
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    #[serde(default)]
+    pub tcp_fast_open: Option<FastOpen>,
     pub tcp_keep_alive_idle: Option<u64>,
     pub tcp_keep_alive_interval: Option<u64>,
     #[serde(default)]
     pub tcp_congestion: String,
     #[serde(default)]
     pub tcp_user_timeout: u32,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+pub enum FastOpen {
+    Enabled(bool),
+    Backlog(i32),
 }
 
 #[derive(Deserialize)]
@@ -137,6 +154,7 @@ pub struct Inbound {
 }
 
 pub struct Profile {
+    pub egress: xray_core_rs::server_adapter::Egress,
     pub filters: xray_core_rs::server_adapter::RouteFilters,
     pub hooks: crate::webhook::Plan,
     pub policy: crate::registry::Policy,
@@ -275,21 +293,17 @@ pub fn parse_source(
                 .all(|f| !local_conflict(f.dest)),
             "recursive TLS fallback"
         );
-        if let Some(r) = &ib.stream_settings.reality_settings {
-            ensure!(
-                r.target.ip().is_loopback() && r.target.port() != 0 && r.xver == 0 && !r.show,
-                "only private loopback REALITY target and xver=0 accepted"
-            );
-            ensure!(
-                inbounds
-                    .iter()
-                    .any(|candidate| candidate.listen.is_loopback()
-                        && candidate.listen == r.target.ip()
-                        && candidate.port == r.target.port()
-                        && candidate.stream_settings.security == "tls"
-                        && matches!(candidate.stream_settings.network.as_str(), "raw" | "tcp")),
-                "REALITY target must be an explicit loopback TLS inbound"
-            );
+    }
+    for i in 0..inbounds.len() {
+        if let Some(r) = &inbounds[i].stream_settings.reality_settings {
+            let plan = crate::fallback::Plan::compile(r, &inbounds, test_loopback)
+                .with_context(|| format!("inbounds[{i}].realitySettings"))?;
+            inbounds[i]
+                .stream_settings
+                .reality_settings
+                .as_mut()
+                .expect("checked REALITY")
+                .plan = Some(plan);
         }
     }
     obj.insert("inbounds".into(), Value::Array(dummy));
@@ -352,6 +366,7 @@ pub fn parse_source(
             ));
         }
     }
+    let egress = crate::egress::take(&mut root, test_loopback)?;
     // Preserve remote credentials in the upstream model only. Error messages
     // are not forwarded, since parser diagnostics may include dynamic values.
     let parsed =
@@ -392,6 +407,7 @@ pub fn parse_source(
     }
     ensure!(!core.outbounds.is_empty(), "missing outbounds");
     Ok(Profile {
+        egress,
         filters: filters.finish(),
         hooks,
         inbounds,

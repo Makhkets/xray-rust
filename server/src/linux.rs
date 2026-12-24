@@ -1,12 +1,19 @@
 //! Per-listener Linux TCP options. Inherit the namespace's default on
 //! XanMod and stock kernels alike. Never change host sysctls or load modules.
-use crate::config::ListenOptions;
+use crate::config::{FastOpen, ListenOptions};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
+
+// TCP_FASTOPEN applies to a listener. The client-side
+// TCP_FASTOPEN_CONNECT option has different semantics.
+mod tfo {
+    use nix::{getsockopt_impl, libc, setsockopt_impl, sockopt_impl};
+    sockopt_impl!(Queue, Both, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, i32);
+}
 
 fn congestion(socket: &Socket) -> Result<String> {
     let name = socket.tcp_congestion()?;
@@ -29,6 +36,25 @@ impl ListenOptions {
             Domain::IPV6
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        if self.accept_proxy_protocol {
+            ensure!(
+                ip.is_loopback(),
+                "PROXY protocol requires a loopback listener"
+            );
+        }
+        if let Some(setting) = self.tcp_fast_open {
+            let queue = match setting {
+                FastOpen::Enabled(true) => 256,
+                FastOpen::Enabled(false) | FastOpen::Backlog(-1) => 0,
+                FastOpen::Backlog(n) => n,
+            };
+            ensure!(
+                (0..=65535).contains(&queue),
+                "invalid TCP Fast Open queue length"
+            );
+            nix::sys::socket::setsockopt(&socket, tfo::Queue, &queue)
+                .context("setting TCP_FASTOPEN on listener")?;
+        }
         if !self.tcp_congestion.is_empty() {
             ensure!(
                 self.tcp_congestion.len() < 16
@@ -119,6 +145,7 @@ mod tests {
             tcp_user_timeout: 7300,
             tcp_keep_alive_idle: Some(90),
             tcp_keep_alive_interval: Some(27),
+            ..Default::default()
         };
         let listener = opts.listen(addr).unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap())
@@ -144,6 +171,28 @@ mod tests {
             platform().unwrap()["tcpCongestion"],
             baseline["tcpCongestion"]
         );
+    }
+
+    #[test]
+    fn fast_open_queue_and_local_proxy_policy() {
+        let ip = Ipv4Addr::LOCALHOST.into();
+        for (value, expected) in [("true", 256), ("false", 0), ("24", 24), ("-1", 0)] {
+            let opts: ListenOptions = serde_json::from_str(&format!(
+                r#"{{"tcpFastOpen":{value},"acceptProxyProtocol":true}}"#
+            ))
+            .unwrap();
+            let socket = opts.socket(ip).unwrap();
+            let actual = nix::sys::socket::getsockopt(&socket, tfo::Queue).unwrap();
+            assert_eq!(actual, expected);
+            assert!(opts.check(Ipv4Addr::UNSPECIFIED.into()).is_err());
+        }
+        for bad in [-2, 65536] {
+            let opts = ListenOptions {
+                tcp_fast_open: Some(FastOpen::Backlog(bad)),
+                ..Default::default()
+            };
+            assert!(opts.check(ip).is_err());
+        }
     }
 
     #[test]

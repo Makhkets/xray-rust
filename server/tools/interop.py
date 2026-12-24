@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -102,6 +103,8 @@ class Tcp(socketserver.ThreadingTCPServer):
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
+        if self.server.source and self.client_address[0] != self.server.source:
+            return
         sock = self.request
         sock.settimeout(8)
         if self.server.context:
@@ -118,21 +121,98 @@ class Echo(socketserver.BaseRequestHandler):
 
 class Datagram(socketserver.BaseRequestHandler):
     def handle(self):
+        if self.server.source and self.client_address[0] != self.server.source:
+            return
         data, sock = self.request
         sock.sendto(data, self.client_address)
 
 
 @contextmanager
-def endpoint(context=None, response=None, udp=False):
+def endpoint(context=None, response=None, udp=False, source=None):
     factory, handler = (socketserver.UDPServer, Datagram) if udp else (Tcp, Echo)
     with factory((LOCAL, 0), handler) as server:
         server.response, server.context = response, context
+        server.source = source
         worker = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
         worker.start()
         try:
             yield server.server_address[1]
         finally:
             server.shutdown()
+            worker.join(3)
+
+
+def pump(a, b):
+    pair = {a: b, b: a}
+    while pair:
+        reads = select.select(list(pair), [], [], 10)[0]
+        if not reads:
+            return
+        for sock in reads:
+            data = sock.recv(16384)
+            if data:
+                pair[sock].sendall(data)
+            else:
+                pair.pop(sock).shutdown(socket.SHUT_WR)
+
+
+@contextmanager
+def proxy_front(port, version=1):
+    """Local load balancer for testing a PROXY-only listener."""
+    check(version in (1, 2), "unsupported test PROXY version")
+
+    class Front(socketserver.BaseRequestHandler):
+        def handle(self):
+            with connect(port) as core:
+                src = self.client_address[1]
+                if version == 1:
+                    hdr = f"PROXY TCP4 192.0.2.5 192.0.2.6 {src} {port}\r\n".encode("ascii")
+                else:
+                    hdr = (b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c" +
+                           socket.inet_aton("192.0.2.5") + socket.inet_aton("192.0.2.6") +
+                           struct.pack("!HH", src, port))
+                core.sendall(hdr)
+                self.request.settimeout(8)
+                pump(self.request, core)
+
+    with Tcp((LOCAL, 0), Front) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
+        worker.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            worker.join(3)
+
+
+@contextmanager
+def unix_site(path, backend):
+    headers = []
+
+    class Site(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(8)
+            header = bytearray()
+            while not header.endswith(b"\r\n"):
+                check(len(header) < 107, "long PROXY header")
+                header += exact(self.request, 1)
+            fields = header.rstrip().split(b" ")
+            check(len(fields) == 6 and fields[:4] == [b"PROXY", b"TCP4", b"127.0.0.1", b"127.0.0.1"],
+                  "unexpected PROXY source")
+            headers.append((int(fields[4]), int(fields[5])))
+            with connect(backend) as svc:
+                pump(self.request, svc)
+
+    class Origin(Tcp):
+        address_family = socket.AF_UNIX
+
+    with Origin(str(path), Site) as site:
+        worker = threading.Thread(target=site.serve_forever, args=(.03,), daemon=True)
+        worker.start()
+        try:
+            yield headers
+        finally:
+            site.shutdown()
             worker.join(3)
 
 
@@ -228,10 +308,11 @@ class Lab:
         check(child.returncode == 0, "server failed graceful shutdown")
 
     @contextmanager
-    def client(self, mode, user=None, flow=VISION, sid=None, idle=None, port_override=None, transport=None):
+    def client(self, mode, user=None, flow=VISION, sid=None, idle=None, port_override=None, transport=None,
+               server_name=NAME):
         port = available()
         security = "reality" if mode == "reality" else "tls"
-        settings = dict(serverName=NAME, fingerprint="edge" if mode == "tls" else "firefox")
+        settings = dict(serverName=server_name, fingerprint="firefox")
         if security == "reality":
             settings.update(password=self.password, shortId=sid or self.sid)
         else:
@@ -275,14 +356,14 @@ class Lab:
                 if encrypted:
                     check(sock.version() == "TLSv1.3", "inner TLS version")
 
-    def datagrams(self, proxy):
+    def datagrams(self, proxy, port=None):
         with connect(proxy) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(5)
             sock.bind((LOCAL, 0))
             relay = negotiate(control, sock.getsockname()[1], 3)
             for size in (32, 1137, 17):
                 data = os.urandom(size)
-                header = b"\0\0\0\x01" + socket.inet_aton(LOCAL) + struct.pack("!H", self.udp)
+                header = b"\0\0\0\x01" + socket.inet_aton(LOCAL) + struct.pack("!H", port or self.udp)
                 sock.sendto(header + data, (LOCAL, relay))
                 result = sock.recv(65535)
                 check(result == header + data, "UDP response mismatch")
@@ -572,6 +653,152 @@ class Lab:
         finally:
             self.cfg = original
 
+    def separate_tls(self):
+        cfg = self.profile()
+        inbound = cfg["inbounds"][2]
+        stream = inbound["streamSettings"]
+        dest = f"{LOCAL}:{self.encrypted}"
+        cap = dict(afterBytes=4096, bytesPerSec=32768, burstBytesPerSec=32768)
+        stream["realitySettings"].update(target=dest, limitFallbackUpload=cap, limitFallbackDownload=cap)
+        stream["sockopt"] = dict(acceptProxyProtocol=True, tcpFastOpen=True, tcpUserTimeout=30000)
+        args = [self.server, "run", "-config", self.save(cfg, "separate.json"), "--test-loopback"]
+        env = dict(os.environ)
+        key = "XRAY_SERVER_REALITY_TARGETS"
+        env.pop(key, None)
+        for item in (None, "*", f"{LOCAL}:443"):
+            if item is not None:
+                env[key] = json.dumps([item])
+            result = sp.run([*args, "-test"], capture_output=True, timeout=10, env=env)
+            check(result.returncode and b"separate REALITY target" in result.stderr, "target policy")
+        env[key] = json.dumps([dest])
+        sp.run([*args, "-test"], check=True, timeout=10, env=env)
+        with process(args, self.reality, self.log, env):
+            with self.client("reality") as proxy:
+                self.negative(proxy)
+            for version in (1, 2):
+                with proxy_front(self.reality, version) as front:
+                    with self.client("reality", port_override=front) as proxy:
+                        self.exchange(proxy, True, 65536)
+                        self.datagrams(proxy)
+                    with self.ctx.wrap_socket(connect(front), server_hostname=NAME) as tls:
+                        payload = os.urandom(49152)
+                        start = time.monotonic()
+                        tls.sendall(payload)
+                        check(exact(tls, len(payload)) == payload, "separate TLS payload")
+                        check(time.monotonic() - start > .28, "fallback limit missing")
+                    # The echo certificate is trusted. The separate target
+                    # should still get no connection on a mismatched SNI.
+                    with connect(front) as sock:
+                        try:
+                            wrong = ssl.create_default_context(cafile=str(self.cert))
+                            wrong.check_hostname = False
+                            with wrong.wrap_socket(sock, server_hostname="different.example"):
+                                raise AssertionError("independent target accepted an unrelated name")
+                        except (OSError, EOFError):
+                            pass
+        print("PASS approved TLS service, PROXY v1/v2, TCP Fast Open, rate limits and mismatched SNI denial", flush=True)
+
+    def unix_target(self):
+        cfg = self.profile()
+        path = self.path / "origin.sock"
+        stream = cfg["inbounds"][2]["streamSettings"]
+        stream["realitySettings"].update(target=str(path), serverNames=[""], xver=1)
+        args = [self.server, "run", "-config", self.save(cfg, "unix.json"), "--test-loopback"]
+        env = dict(os.environ, XRAY_SERVER_REALITY_TARGETS=json.dumps([str(path)]))
+        env.pop("XRAY_SERVER_LEGACY_CERT_NAME", None)
+        with unix_site(path, self.encrypted) as headers:
+            denied = sp.run([*args, "-test"], env=env, capture_output=True, timeout=10)
+            check(denied.returncode and b"legacy certificate name" in denied.stderr, "missing site opt-in")
+            env["XRAY_SERVER_LEGACY_CERT_NAME"] = NAME
+            with process(args, self.reality, self.log, env):
+                with self.client("reality", server_name=LOCAL) as proxy:
+                    self.exchange(proxy, True, 32768)
+                    self.datagrams(proxy)
+                with self.client("reality") as proxy:
+                    self.negative(proxy)
+                check(not headers, "unexpected fallback on named or authenticated connection")
+                ctx = ssl.create_default_context(cafile=str(self.cert))
+                ctx.check_hostname = False
+                with ctx.wrap_socket(connect(self.reality), server_hostname=None) as sock:
+                    check(sock.getpeercert(binary_form=True) == ssl.PEM_cert_to_DER_cert(self.cert.read_text()),
+                          "wrong Unix origin certificate")
+                    check(headers == [(sock.getsockname()[1], self.reality)], "wrong PROXY ports")
+                    data = os.urandom(16384)
+                    sock.sendall(data)
+                    check(exact(sock, len(data)) == data, "Unix origin payload")
+        print("PASS opt-in legacy Unix TLS site, PROXY address and port, Go client and strict name matching",
+              flush=True)
+
+    def egress_policy(self):
+        def direct():
+            cfg = self.profile()
+            cfg["inbounds"] = [cfg["inbounds"][1]]
+            cfg.pop("api")
+            cfg["routing"]["rules"] = [dict(type="field", network="tcp,udp", outboundTag="DIRECT")]
+            return cfg
+
+        def server(cfg, stock):
+            cmd = [self.xray if stock else self.server, "run", "-config", self.save(cfg, "egress.json")]
+            if not stock:
+                cmd.append("--test-loopback")
+            return process(cmd, self.tls, self.log)
+
+        def payload(proxy, port):
+            with socks(proxy, port) as sock:
+                data = os.urandom(16384)
+                sock.sendall(data)
+                check(exact(sock, len(data)) == data, "egress mismatch")
+
+        def permits(*spec):
+            return [dict(action="allow", ip=["127.0.0.1/32"], network=network, port=port)
+                    for network, port in spec] + [dict(action="block", network="tcp,udp")]
+
+        source = "127.0.0.2"
+        with endpoint(source=source) as tcp, endpoint(udp=True, source=source) as udp:
+            cfg = direct()
+            cfg["outbounds"][0]["sendThrough"] = source
+            cfg["outbounds"][0]["settings"] = dict(finalRules=permits(("tcp", tcp), ("udp", udp)))
+            for stock in (True, False):
+                with server(cfg, stock), self.client("tls") as proxy:
+                    payload(proxy, tcp)
+                    self.datagrams(proxy, udp)
+            cfg["outbounds"][0]["settings"] = dict(finalRules=[dict(action="block", network="tcp,udp")])
+            with server(cfg, False), self.client("tls") as proxy:
+                self.negative(proxy)
+        print("PASS direct sendThrough socket source on TCP and UDP, Go control and final rule denial", flush=True)
+
+        cfg = direct()
+        unused = available()
+        cfg["outbounds"][0]["settings"] = dict(finalRules=permits(("tcp", self.echo)))
+        cfg["outbounds"] += [
+            dict(tag="BACK", protocol="loopback", settings=dict(inboundTag="REENTER")),
+            dict(tag="PORT", protocol="freedom", settings=dict(redirect=f":{self.echo}"),
+                 streamSettings=dict(sockopt=dict(dialerProxy="BACK"))),
+        ]
+        cfg["routing"]["rules"] = [
+            dict(type="field", inboundTag=["TLS"], network="tcp", port=str(unused), outboundTag="PORT"),
+            dict(type="field", inboundTag=["REENTER"], network="tcp", port=str(self.echo), outboundTag="DIRECT"),
+            dict(type="field", network="tcp,udp", outboundTag="BLOCK"),
+        ]
+        for stock in (True, False):
+            copy_cfg = copy.deepcopy(cfg)
+            if stock:
+                # The stock freedom also checks the intermediate loopback
+                # hop's address before handing it to the internal dispatcher.
+                copy_cfg["outbounds"][-1]["settings"]["finalRules"] = permits(
+                    ("tcp", unused), ("tcp", self.echo))
+            with server(copy_cfg, stock), self.client("tls") as proxy:
+                payload(proxy, unused)
+                self.negative(proxy)
+        cfg["routing"]["rules"][1]["outboundTag"] = "PORT"
+        with server(cfg, False), self.client("tls") as proxy:
+            try:
+                payload(proxy, unused)
+                raise AssertionError("loopback cycle escaped")
+            except (OSError, EOFError):
+                pass
+        print("PASS TCP port change and loopback route, Go control, direct rejection and loop guard", flush=True)
+
     def suite(self):
         self.native_udp()
         for port in (self.tls, self.reality):
@@ -641,6 +868,9 @@ def main():
             lab.renew()
             lab.routed()
             lab.http2()
+            lab.separate_tls()
+            lab.unix_target()
+            lab.egress_policy()
         except BaseException:
             for log in (lab.log, lab.path / "client.log"):
                 if log.exists():
