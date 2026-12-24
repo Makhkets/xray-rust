@@ -4,8 +4,10 @@ use crate::wire_io::{read_first, Carrier, Record};
 use anyhow::{ensure, Context, Result};
 use arc_swap::ArcSwap;
 use rustls::{
+    client::verify_server_name,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
-    server::Acceptor,
+    server::{Acceptor, ClientHello, ParsedCertificate, ResolvesServerCert},
+    sign::CertifiedKey,
     ServerConfig, ServerConnection,
 };
 use shoes_reality::{Address, NetLocation, RealityServerConfig, RealityServerConnection};
@@ -31,26 +33,79 @@ pub enum Accepted {
     },
 }
 
-fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
-    ensure!(
-        cfg.certificates.len() == 1,
-        "one certificate chain required per TLS listener"
-    );
-    let pair = &cfg.certificates[0];
+#[derive(Debug)]
+struct Certificates {
+    chains: Vec<Arc<CertifiedKey>>,
+    reject_unknown: bool,
+}
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let first = self.chains.first()?;
+        if self.chains.len() == 1 && !self.reject_unknown {
+            return Some(first.clone());
+        }
+        let name = hello
+            .server_name()
+            .and_then(|s| ServerName::try_from(s).ok());
+        if let Some(name) = name {
+            for pair in &self.chains {
+                let certificate = ParsedCertificate::try_from(pair.end_entity_cert().ok()?).ok()?;
+                if verify_server_name(&certificate, &name).is_ok()
+                    && pair.key.choose_scheme(hello.signature_schemes()).is_some()
+                {
+                    return Some(pair.clone());
+                }
+            }
+        }
+        (!self.reject_unknown).then(|| first.clone())
+    }
+}
+
+// Read both halves of a key pair from the same kind of source. During a
+// renewal the caller replaces the entire set only once all pairs validate.
+fn load_pair(
+    pair: &crate::config::Certificate,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
     ensure!(
         matches!(pair.usage.as_str(), "" | "encipherment"),
         "unsupported certificate usage"
     );
+    let (chain, key) = match (
+        &pair.certificate_file,
+        &pair.key_file,
+        &pair.certificate,
+        &pair.key,
+    ) {
+        (Some(c), Some(k), None, None) => (
+            CertificateDer::pem_file_iter(c)
+                .context("open TLS certificate")?
+                .collect::<Result<Vec<_>, _>>()
+                .context("read certificate chain")?,
+            PrivateKeyDer::from_pem_file(k).map_err(|_| anyhow::anyhow!("read TLS private key"))?,
+        ),
+        (None, None, Some(c), Some(k)) => (
+            CertificateDer::pem_slice_iter(c.join("\n").as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .context("read inline certificate chain")?,
+            PrivateKeyDer::from_pem_slice(k.join("\n").as_bytes())
+                .map_err(|_| anyhow::anyhow!("read inline private key"))?,
+        ),
+        _ => anyhow::bail!("use either a pair of PEM files or two inline PEM arrays"),
+    };
+    let certified = CertifiedKey::from_der(chain, key, provider)
+        .map_err(|_| anyhow::anyhow!("invalid certificate chain or key mismatch"))?;
+    certified
+        .keys_match()
+        .map_err(|_| anyhow::anyhow!("unverified TLS key pair"))?;
+    Ok(Arc::new(certified))
+}
+
+fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
     ensure!(
-        !cfg.reject_unknown_sni,
-        "rejectUnknownSni requires explicit SNI dispatch"
+        !cfg.certificates.is_empty(),
+        "at least one TLS certificate is required"
     );
-    let chain = CertificateDer::pem_file_iter(&pair.certificate_file)
-        .context("open TLS certificate")?
-        .collect::<Result<Vec<_>, _>>()
-        .context("read certificate chain")?;
-    let key = PrivateKeyDer::from_pem_file(&pair.key_file)
-        .map_err(|_| anyhow::anyhow!("read TLS private key"))?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !cfg.cipher_suites.is_empty() {
         let mut suites = Vec::new();
@@ -76,11 +131,18 @@ fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
         ("" | "1.2", "1.2") => &[&rustls::version::TLS12],
         _ => anyhow::bail!("unsupported TLS version range"),
     };
+    let resolver = Certificates {
+        chains: cfg
+            .certificates
+            .iter()
+            .map(|p| load_pair(p, &provider))
+            .collect::<Result<_>>()?,
+        reject_unknown: cfg.reject_unknown_sni,
+    };
     let mut tls = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)?
         .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|_| anyhow::anyhow!("invalid certificate chain or key mismatch"))?;
+        .with_cert_resolver(Arc::new(resolver));
     for alpn in &cfg.alpn {
         ensure!(
             !alpn.is_empty() && alpn.len() <= 255 && alpn.is_ascii(),
@@ -92,14 +154,24 @@ fn load_tls(cfg: &Tls) -> Result<Arc<ServerConfig>> {
 }
 
 fn load_reality(cfg: &Reality) -> Result<Security> {
-    ensure!(
-        !cfg.server_names.is_empty()
-            && cfg
-                .server_names
-                .iter()
-                .all(|s| matches!(ServerName::try_from(s.as_str()), Ok(ServerName::DnsName(_)))),
-        "explicit REALITY DNS names required"
-    );
+    // Existing mixed profiles may also list legacy IP literals and an
+    // empty string. Neither is a DNS SNI or a wildcard. Unnamed clients
+    // follow the local TLS path, never the REALITY admission path.
+    let mut names = Vec::new();
+    for host in &cfg.server_names {
+        if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        ensure!(
+            matches!(
+                ServerName::try_from(host.as_str()),
+                Ok(ServerName::DnsName(_))
+            ),
+            "invalid REALITY DNS name"
+        );
+        names.push(host.to_owned());
+    }
+    ensure!(!names.is_empty(), "explicit REALITY DNS names required");
     let private_key = shoes_reality::decode_private_key(&cfg.private_key)
         .map_err(|_| anyhow::anyhow!("invalid REALITY key"))?;
     ensure!(private_key != [0; 32], "empty REALITY key");
@@ -119,10 +191,7 @@ fn load_reality(cfg: &Reality) -> Result<Security> {
     let template = RealityServerConfig {
         private_key,
         short_ids,
-        dest: NetLocation::new(
-            Address::Hostname(cfg.server_names[0].clone()),
-            cfg.target.port(),
-        ),
+        dest: NetLocation::new(Address::Hostname(names[0].clone()), cfg.target.port()),
         max_time_diff: (cfg.max_time_diff > 0).then_some(cfg.max_time_diff),
         min_client_version: None,
         max_client_version: None,
@@ -130,7 +199,7 @@ fn load_reality(cfg: &Reality) -> Result<Security> {
     };
     Ok(Security::Reality {
         template,
-        names: cfg.server_names.clone(),
+        names,
         target: cfg.target,
     })
 }

@@ -17,6 +17,7 @@ const CHUNK: usize = 16 * 1024;
 pub enum Record {
     Tls(Box<ServerConnection>),
     Reality(Box<RealityServerConnection>),
+    Retired,
 }
 
 fn record_size(header: &[u8]) -> io::Result<usize> {
@@ -43,11 +44,13 @@ impl Record {
         match self {
             Self::Tls(c) => c.is_handshaking(),
             Self::Reality(c) => c.is_handshaking(),
+            Self::Retired => false,
         }
     }
     fn feed(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let n = match self {
+                Self::Retired => return Err(ErrorKind::InvalidData.into()),
                 Self::Tls(c) => {
                     let n = c.read_tls(&mut bytes)?;
                     c.process_new_packets()
@@ -68,6 +71,7 @@ impl Record {
     }
     fn plaintext(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
+            Self::Retired => Err(ErrorKind::InvalidData.into()),
             Self::Tls(c) => c.reader().read(buf),
             Self::Reality(c) => {
                 let mut reader = c.reader();
@@ -83,6 +87,7 @@ impl Record {
         match self {
             Self::Tls(c) => c.wants_write(),
             Self::Reality(c) => c.wants_write(),
+            Self::Retired => false,
         }
     }
     fn encrypt(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
@@ -90,6 +95,7 @@ impl Record {
             let n = match self {
                 Self::Tls(c) => c.write_tls(out)?,
                 Self::Reality(c) => c.write_tls(out)?,
+                Self::Retired => return Err(ErrorKind::BrokenPipe.into()),
             };
             if n == 0 {
                 return Err(ErrorKind::WriteZero.into());
@@ -101,12 +107,14 @@ impl Record {
         match self {
             Self::Tls(c) => c.writer().write(src),
             Self::Reality(c) => c.writer().write(src),
+            Self::Retired => Err(ErrorKind::BrokenPipe.into()),
         }
     }
     fn close(&mut self) {
         match self {
             Self::Tls(c) => c.send_close_notify(),
             Self::Reality(c) => c.send_close_notify(),
+            Self::Retired => {}
         }
     }
 }
@@ -120,6 +128,7 @@ pub struct Carrier {
     sent: usize,
     closed: bool,
     direct_write: bool,
+    direct_read: bool,
 }
 
 impl Carrier {
@@ -133,6 +142,7 @@ impl Carrier {
             sent: 0,
             closed: false,
             direct_write: false,
+            direct_read: false,
         };
         this.flush().await?;
         while this.codec.handshaking() {
@@ -148,12 +158,13 @@ impl Carrier {
         match &self.codec {
             Record::Tls(c) => c.protocol_version() == Some(ProtocolVersion::TLSv1_3),
             Record::Reality(_) => true,
+            Record::Retired => false,
         }
     }
     pub fn alpn(&self) -> &[u8] {
         match &self.codec {
             Record::Tls(c) => c.alpn_protocol().unwrap_or_default(),
-            Record::Reality(_) => &[],
+            Record::Reality(_) | Record::Retired => &[],
         }
     }
 
@@ -203,10 +214,24 @@ impl Carrier {
             self.codec.encrypt(&mut self.outgoing)?;
         }
     }
+    // Vision can switch the two directions at different times. Only after
+    // both transitions and the final encrypted flush is it safe to release
+    // the outer TLS state. Long-lived flows no longer pin a pair of record
+    // buffers or an unused TLS/REALITY session.
+    fn release_if_direct(&mut self) {
+        if self.direct_read && self.direct_write {
+            debug_assert_eq!(self.filled, 0);
+            debug_assert!(self.outgoing.is_empty());
+            self.codec = Record::Retired;
+            self.incoming = Vec::new();
+            self.outgoing = Vec::new();
+        }
+    }
     fn switch_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.direct_write {
             ready!(self.drain(cx))?;
             self.direct_write = true;
+            self.release_if_direct();
         }
         Poll::Ready(Ok(()))
     }
@@ -219,6 +244,9 @@ impl AsyncRead for Carrier {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.direct_read {
+            return Poll::Ready(Err(ErrorKind::InvalidData.into()));
+        }
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -283,6 +311,10 @@ impl VisionStreamIo for Carrier {
         let this = self.get_mut();
         if this.filled != 0 {
             return Poll::Ready(Err(ErrorKind::InvalidData.into()));
+        }
+        if !this.direct_read {
+            this.direct_read = true;
+            this.release_if_direct();
         }
         Pin::new(&mut this.stream).poll_read(cx, out)
     }

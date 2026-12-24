@@ -83,17 +83,29 @@ impl DatagramSession {
         }
         Ok(())
     }
-    pub async fn receive(&self, buf: &mut [u8]) -> Result<(Target, usize), CoreError> {
+    pub async fn receive(&self) -> Result<(Target, Vec<u8>), CoreError> {
         match &self.io {
-            DatagramIo::Connected(s) => Ok((self.target.clone(), s.recv(buf).await?)),
+            DatagramIo::Connected(socket) => loop {
+                socket.readable().await?;
+                // No scratch buffer is held across an await. Thousands of
+                // idle associations can share one receive buffer per worker.
+                thread_local! {
+                    static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0;65536]);
+                }
+                let result =
+                    BUFFER.with_borrow_mut(|buf| socket.try_recv(buf).map(|n| buf[..n].to_vec()));
+                match result {
+                    Ok(bytes) => return Ok((self.target.clone(), bytes)),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            },
             DatagramIo::Proxy(s) => {
                 let src = s.recv().await?;
-                let n = src.payload.len();
-                if n > buf.len() {
+                if src.payload.len() > 65535 {
                     return Err(CoreError::UnsupportedOutboundNetwork);
                 }
-                buf[..n].copy_from_slice(&src.payload);
-                Ok((src.source, n))
+                Ok((src.source, src.payload))
             }
         }
     }
@@ -109,37 +121,99 @@ struct Snapshot {
     policy: Arc<RoutingPolicyState>,
     ids: Vec<usize>,
 }
+struct Views {
+    all: Arc<Snapshot>,
+    intervals: std::collections::BTreeMap<u16, Arc<Snapshot>>,
+}
+impl Views {
+    fn build(
+        router: &OutboundRouter,
+        policy: Arc<RoutingPolicyState>,
+        ids: Vec<usize>,
+        filters: &crate::server_adapter::RouteFilters,
+    ) -> Self {
+        let all = Arc::new(Snapshot { policy, ids });
+        let mut intervals = std::collections::BTreeMap::new();
+        let mut cached = std::collections::HashMap::<&[usize], Arc<Snapshot>>::new();
+        // Keep rule order, including IPIfNonMatch and IPOnDemand. Reuse an
+        // identical view for disjoint intervals with the same exclusions.
+        for (&start, skipped) in filters {
+            let view = cached.entry(skipped.as_slice()).or_insert_with(|| {
+                if skipped.is_empty() {
+                    return all.clone();
+                }
+                let old = &all.policy.routing;
+                let (ids, rules) = all
+                    .ids
+                    .iter()
+                    .copied()
+                    .zip(&old.rules)
+                    .filter(|(index, _)| skipped.binary_search(index).is_err())
+                    .map(|(index, rule)| (index, rule.clone()))
+                    .unzip();
+                let routing = xray_config::RoutingConfig {
+                    rules,
+                    balancers: old.balancers.clone(),
+                    domain_strategy: old.domain_strategy,
+                };
+                let policy = Arc::new(RoutingPolicyState {
+                    revision: all.policy.revision,
+                    dns_route_prefilter: OutboundRouter::dns_route_prefilter(
+                        router.graph(),
+                        &routing,
+                    ),
+                    sniffed_routing: super::SniffedRouting::of(&routing),
+                    routing,
+                });
+                Arc::new(Snapshot { policy, ids })
+            });
+            intervals.insert(start, view.clone());
+        }
+        Self { all, intervals }
+    }
+    fn at(&self, code: u16) -> Arc<Snapshot> {
+        self.intervals
+            .range(..=code)
+            .next_back()
+            .map(|(_, view)| view)
+            .unwrap_or(&self.all)
+            .clone()
+    }
+}
 pub(crate) struct RuleTable {
-    snapshot: RwLock<Arc<Snapshot>>,
+    snapshot: RwLock<Views>,
     notifications: bool,
+    filters: crate::server_adapter::RouteFilters,
 }
 
 impl RuleTable {
-    pub(crate) fn new(router: &OutboundRouter, notifications: bool) -> Self {
+    pub(crate) fn new(
+        router: &OutboundRouter,
+        notifications: bool,
+        filters: crate::server_adapter::RouteFilters,
+    ) -> Self {
         let policy = router.routing_policy_state();
         let ids = (0..policy.routing.rules.len()).collect();
         Self {
-            snapshot: RwLock::new(Arc::new(Snapshot { policy, ids })),
+            snapshot: RwLock::new(Views::build(router, policy, ids, &filters)),
             notifications,
+            filters,
         }
     }
     pub(crate) fn ids(&self) -> Vec<usize> {
-        self.snapshot.read().expect("rule table").ids.clone()
+        self.snapshot.read().expect("rule table").all.ids.clone()
     }
     pub(crate) fn remove(&self, router: &OutboundRouter, original: usize) -> Result<(), CoreError> {
         let mut current = self.snapshot.write().expect("rule table");
-        let Some(position) = current.ids.iter().position(|id| *id == original) else {
+        let Some(position) = current.all.ids.iter().position(|id| *id == original) else {
             return Err(CoreError::NoSupportedOutbound);
         };
-        let mut routing = current.policy.routing.clone();
-        let mut ids = current.ids.clone();
+        let mut routing = current.all.policy.routing.clone();
+        let mut ids = current.all.ids.clone();
         routing.rules.remove(position);
         ids.remove(position);
         router.replace_routing_policy(routing)?;
-        *current = Arc::new(Snapshot {
-            policy: router.routing_policy_state(),
-            ids,
-        });
+        *current = Views::build(router, router.routing_policy_state(), ids, &self.filters);
         Ok(())
     }
     pub(crate) async fn select(
@@ -149,16 +223,23 @@ impl RuleTable {
         routed: &Target,
         dial: &Target,
         resolver: &dyn DnsResolver,
+        code: u16,
     ) -> Result<(OutboundNodeId, Option<usize>), CoreError> {
+        let snapshot = self.snapshot.read().expect("rule table").at(code);
         if !self.notifications {
             return Ok((
                 router
-                    .select_session_node_with_resolver(ctx, routed, dial, resolver)
+                    .select_configured_node_with_resolver_in_policy(
+                        &snapshot.policy,
+                        ctx,
+                        routed,
+                        dial,
+                        resolver,
+                    )
                     .await?,
                 None,
             ));
         }
-        let snapshot = self.snapshot.read().expect("rule table").clone();
         let rules = &snapshot.policy.routing;
         // The resolver returns a reference into this snapshot. Compare identity,
         // not outbound tags, because several rules can share one outbound.

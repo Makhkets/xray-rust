@@ -14,7 +14,7 @@ server workspace and its dependency lock are independent.
 
 Run from the root of the fork on Linux. Use the Rust toolchain pinned in
 [../rust-toolchain.toml](../rust-toolchain.toml), a C toolchain, CMake,
-protobuf compiler, OpenSSL, Python 3.10+ and Node.js 24+ with npm. Set
+protobuf compiler, OpenSSL, Python 3.11+ and Node.js 24+ with npm. Set
 <code>XRAY_REFERENCE</code> to the official Xray-core 26.11.9 executable for
 the interop test. Test keys, identities and certificates are generated in a
 private temporary directory. The test only connects to loopback and abstract
@@ -22,11 +22,12 @@ Unix sockets.
 
 ~~~sh
 cargo test --locked --manifest-path server/Cargo.toml
-cargo build --release --locked --manifest-path server/Cargo.toml
+bash server/tools/build-release.sh
 npm ci --prefix server/tools/sdk --ignore-scripts --no-audit --no-fund
 python3 server/tools/interop.py --binary server/target/release/xray-rust-server --sdk --stress 60
 ~~~
 
+The release script strips symbols and checks for embedded local build paths.
 If you set <code>CARGO_TARGET_DIR</code>, use the binary from its release
 directory. Set <code>XRAY_LOCATION_ASSET</code> to a trusted directory for
 profiles with geoip.dat or geosite.dat.
@@ -81,15 +82,53 @@ A shared profile can change multiple nodes at once.
 | Capability | Coverage |
 | --- | --- |
 | Inbound | VLESS v0, UUID, level 0, decryption none, TCP/RAW over TLS or REALITY, optional xtls-rprx-vision |
-| TLS | PEM key and one certificate chain, supported cipher selection, ALPN and local HTTP fallbacks, refresh on a one-minute interval |
+| TLS | Multiple PEM file or inline key pairs, SNI selection, optional strict SAN checking, ALPN and local fallbacks, one-minute or SIGHUP reload |
 | REALITY | Explicit SNI list and short IDs, X25519, mandatory loopback TLS target on the same node, legacy TLS client compatibility |
 | Data | TCP, native UDP and UDP-only XUDP associations with bounded destinations. Direct connections reject nonpublic addresses |
+| Routing | Native client router and balancers, ordered vlessRoute filters, per-user rules, sniffing and local rule removal |
 | Control | Node config via HTTP on an abstract Unix socket, local Xray gRPC user updates, online and traffic counters, system health, routing queries, local rule notifications and blocker removal |
-| Verification | Go Xray client, TLS trust and name checks, binary payload comparison both ways, UDP echo, credential denial, revocation in flight, SDK and managed startup |
+| Verification | Go Xray client, TLS trust and name checks, binary payload comparison both ways, UDP echo, credential denial, revocation in flight, certificate rotation, SDK, managed startup and rollback |
 
 Local traffic tests require an explicit <code>--test-loopback</code> flag. It
 requires all listeners to be local and is rejected with a managed config
 source. It is never a deployment option.
+
+## Load and routing checks
+
+With the SDK installed as above, use a clean network namespace and
+synthetic users. The first command checks registry size, traffic resets,
+online attribution on both direct and legacy connections, certificate
+reload with active sessions, and disconnect accounting. The second keeps
+real Vision connections open through Go Xray and compares a second round
+of payloads after all connections have been established.
+
+~~~sh
+python3 server/tools/load.py --binary "$bin" --users 60000 --active 1024
+python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 256
+~~~
+
+Use <code>--mode tls</code> or <code>--mode legacy</code> to exercise the other
+entry points. <code>--stock</code> runs the Go server as a control.
+More than 512 Vision sessions require a network namespace with only
+loopback. Check file descriptor and ephemeral port limits before scaling.
+The resident memory report covers just the server. It excludes kernel
+socket memory, the load generator, management services and clients.
+Do not use loopback results as an estimate of Internet throughput.
+
+A profile with an explicit <code>vlessRoute</code> condition uses the two
+routing bytes of the VLESS wire ID as a user-selectable label. These
+labels cannot authorize access. Users differing only in those bytes
+are rejected in that mode. With no such rule the full UUID is required.
+At most 129 interval starts can be compiled per profile.
+
+The server bounds concurrent accepted sockets at 32768, handshakes at
+1024 and outgoing UDP associations at 8192, with a 16 MiB budget for
+queued UDP payloads. A legacy forwarded connection occupies two accepted
+sockets. Size a canary against the actual mix of connections, client
+registries, DNS and egress routes. Watch failures and memory headroom.
+Check file-backed certificate rotation by sending SIGHUP to the core and
+opening a new verified TLS connection. If a new key pair is invalid the
+entire old set stays in service.
 
 ## Limits
 
@@ -142,7 +181,7 @@ credentials. For an isolated runner set <code>XRAY_VERIFY_WRAPPER</code>
 to an executable that receives the absolute candidate directory followed by
 <code>bash server/tools/verify.sh</code> and propagates the check's exit status.
 The default runner executes the command in the candidate directory.
-Verification includes the pinned node lab above. Use a clean loopback
+Verification includes traffic tests, small synthetic load tests and the pinned node lab above. Use a clean loopback
 network for tests. The client and server require separate build caches.
 With <code>CARGO_TARGET_DIR</code> set, verification places client artifacts
 in its parent/ subdirectory and server artifacts directly in it.

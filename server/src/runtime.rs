@@ -27,6 +27,7 @@ struct Listener {
 }
 
 pub struct Server {
+    filters: xray_core_rs::server_adapter::RouteFilters,
     hooks: crate::webhook::Plan,
     core: Core,
     listeners: Vec<Arc<Listener>>,
@@ -42,6 +43,7 @@ struct State {
     engine: Arc<Engine>,
     meters: Arc<Meters>,
     udp_slots: Arc<Semaphore>,
+    udp_bytes: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
     peers: Peers,
@@ -150,10 +152,12 @@ impl Listener {
             }
             Request::Authenticated {
                 user,
+                wire_id,
                 vision,
                 command,
             } => {
                 let session = Session {
+                    route_id: u16::from_be_bytes([wire_id[6], wire_id[7]]),
                     hooks: state.hooks.as_deref(),
                     engine: &state.engine,
                     meters: &state.meters,
@@ -165,6 +169,7 @@ impl Listener {
                         .meters
                         .session(&user.email, peer.ip(), &self.input.tag),
                     udp_slots: &state.udp_slots,
+                    udp_bytes: &state.udp_bytes,
                     test_loopback: state.test_loopback,
                 };
                 let run = async {
@@ -174,11 +179,7 @@ impl Listener {
                     })
                     .await??;
                     let client: Box<dyn Stream> = if vision {
-                        Box::new(VisionStream::new(
-                            stream,
-                            user.id.into_bytes(),
-                            DEFAULT_VISION_SEED,
-                        ))
+                        Box::new(VisionStream::new(stream, wire_id, DEFAULT_VISION_SEED))
                     } else {
                         Box::new(stream)
                     };
@@ -241,7 +242,10 @@ impl Server {
     pub fn prepare(profile: Profile, test_loopback: bool) -> Result<Self> {
         let mut listeners = Vec::new();
         for (i, mut input) in profile.inbounds.into_iter().enumerate() {
-            let users = Arc::new(Users::new(&input.settings.flow));
+            let users = Arc::new(Users::with_routes(
+                &input.settings.flow,
+                !profile.filters.is_empty(),
+            ));
             for (j, user) in std::mem::take(&mut input.settings.clients)
                 .into_iter()
                 .enumerate()
@@ -262,6 +266,7 @@ impl Server {
         let core =
             Core::new(profile.core).map_err(|_| anyhow!("invalid upstream core configuration"))?;
         Ok(Self {
+            filters: profile.filters,
             core,
             listeners,
             api: profile.api,
@@ -293,7 +298,7 @@ impl Server {
             .transpose()?;
         let engine = Arc::new(
             self.core
-                .start_for_server(self.hooks.enabled())
+                .start_for_server(self.hooks.enabled(), self.filters)
                 .await
                 .map_err(|_| anyhow!("start upstream runtime"))?,
         );
@@ -302,6 +307,7 @@ impl Server {
             engine: engine.clone(),
             meters: self.meters.clone(),
             udp_slots: Arc::new(Semaphore::new(8192)),
+            udp_bytes: Arc::new(Semaphore::new(16 * 1024 * 1024)),
             sessions: Arc::new(Semaphore::new(32768)),
             handshakes: Arc::new(Semaphore::new(1024)),
             peers: Default::default(),
@@ -322,6 +328,7 @@ impl Server {
             };
             tasks.spawn(api::serve(socket, management, services, stop.clone()));
         }
+        let mut renew = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         eprintln!("VLESS server ready");
@@ -329,18 +336,18 @@ impl Server {
             tokio::select! {
                 _=stop.cancelled()=>break false,
                 _=tasks.join_next()=>break !stop.is_cancelled(),
-                _=interval.tick()=>{
-                    self.meters.prune();
-                    let listeners=self.listeners.clone();
-                    tokio::task::spawn_blocking(move||{
-                        for entry in listeners{
-                            if entry.security.reload(&entry.input.stream_settings).is_err(){
-                                eprintln!("TLS renewal failed, retaining the current certificate");
-                            }
-                        }
-                    }).await?;
-                }
+                _=interval.tick()=>self.meters.prune(),
+                _=renew.recv()=>{},
             }
+            let listeners = self.listeners.clone();
+            tokio::task::spawn_blocking(move || {
+                for entry in listeners {
+                    if entry.security.reload(&entry.input.stream_settings).is_err() {
+                        eprintln!("TLS renewal failed, retaining the current certificate");
+                    }
+                }
+            })
+            .await?;
         };
         stop.cancel();
         if timeout(Duration::from_secs(3), async {

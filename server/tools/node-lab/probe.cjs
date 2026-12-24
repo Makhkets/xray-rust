@@ -21,8 +21,8 @@ if (process.argv[2] === 'payload') {
 }
 
 const local = '127.0.0.1';
-const tlsPort = 20443;
-const realityPort = 21443;
+const tlsPort = 16443;
+const realityPort = 443;
 const egressPort = 22080;
 const id = randomUUID();
 const tag = 'TEST_TLS';
@@ -68,27 +68,68 @@ function request(path, data) {
     });
 }
 
-function startParams(custom) {
-    const inbound = {listen: local, protocol: 'vless', settings: {
+function startParams(custom, dual) {
+    const inbound = {listen: local, protocol: 'vless',
+        sniffing: {enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true, metadataOnly: false},
+        settings: {
         decryption: 'none', clients: [{id, email: username, flow, level: 0}],
     }};
     const inbounds = [
-        {...inbound, tag, port: tlsPort, streamSettings: {network: 'tcp', security: 'tls',
-            tlsSettings: {certificates: [{certificateFile: '/lab/server.pem', keyFile: '/lab/server.key'}],
-                          alpn: ['h2', 'http/1.1']}}},
+        {...inbound, tag, port: dual ? tlsPort : realityPort,
+            settings: {...inbound.settings, fallbacks: [
+                {dest: local + ':18081', xver: 0}, {dest: local + ':18082', xver: 0, alpn: 'h2'},
+            ]},
+            streamSettings: {network: 'tcp', security: 'tls',
+                sockopt: {tcpKeepAliveIdle: 90, tcpKeepAliveInterval: 30},
+                tlsSettings: {certificates: [{certificateFile: '/lab/server.pem', keyFile: '/lab/server.key',
+                                               usage: 'encipherment', ocspStapling: 3600}],
+                              minVersion: '1.2', maxVersion: '1.3', rejectUnknownSni: false,
+                              alpn: ['h2', 'http/1.1']}}},
         {...inbound, tag: 'TEST_REALITY', port: realityPort, settings: {...inbound.settings, flow},
             streamSettings: {network: 'raw', security: 'reality', realitySettings: {
                 target: local + ':' + tlsPort, privateKey: pair.PrivateKey,
                 serverNames: ['server.example'], shortIds: [shortId], xver: 0, show: false,
             }}},
     ];
+    if (!dual) inbounds.pop();
+    const authenticated = suffix => ({
+        tag: 'SOCKS_' + suffix, protocol: 'socks',
+        settings: {servers: [{address: local, port: 22081, users: [{user: 'test', pass: randomUUID()}]}]},
+    });
+    const extra = suffix => ({
+        tag: 'EXTRA_' + suffix, protocol: 'vless',
+        settings: {vnext: [{address: local, port: 22082, users: [{id: randomUUID(), encryption: 'none', flow}]}]},
+        streamSettings: {network: 'raw', security: 'tls', tlsSettings: {
+            serverName: 'outbound.example', fingerprint: dual ? 'firefox' : 'edge', alpn: ['h2','http/1.1'],
+        }},
+    });
     return {
         internals: {forceRestart: true, hashes: {emptyConfig: 'fixture', inbounds:
             inbounds.map(item => ({usersCount: 1, tag: item.tag, hash: 'fixture'}))}},
         xrayConfig: {
             log: {loglevel: 'warning'}, inbounds,
-            outbounds: [{tag: 'RELAY', protocol: 'socks', settings: {address: local, port: egressPort}}],
-            routing: {rules: [{type: 'field', network: 'tcp', outboundTag: 'RELAY'}]},
+            outbounds: [{tag: 'DIRECT', protocol: 'freedom'}, {tag: 'BLOCK', protocol: 'blackhole'},
+                        authenticated(1), authenticated(2),
+                        {tag: 'RELAY', protocol: 'socks', settings: {address: local, port: egressPort}},
+                        extra(1), extra(2)],
+            routing: {
+                rules: [
+                    {type: 'field', ip: ['geoip:private'], outboundTag: 'BLOCK'},
+                    {type: 'field', protocol: ['bittorrent'], outboundTag: 'BLOCK'},
+                    {type: 'field', network: 'tcp', port: '25,465,587', ruleTag: 'mail', outboundTag: 'BLOCK'},
+                    {type: 'field', domain: ['full:echo.example'], network: 'tcp', balancerTag: 'LOAD'},
+                    {type: 'field', domain: ['full:secondary.example'], network: 'tcp', balancerTag: 'PING'},
+                    {type: 'field', network: 'tcp,udp', outboundTag: 'BLOCK'},
+                ],
+                balancers: [
+                    {tag: 'LOAD', selector: ['SOCKS_'], fallbackTag: 'RELAY', strategy: {
+                        type: 'leastLoad', settings: {maxRTT: '2s', expected: 1, tolerance: 0.1}}},
+                    {tag: 'PING', selector: ['EXTRA_'], fallbackTag: 'BLOCK', strategy: {type: 'leastPing'}},
+                ],
+            },
+            burstObservatory: {subjectSelector: ['SOCKS_', 'EXTRA_'], pingConfig: {
+                destination: 'https://probe.example/health', interval: '3m', timeout: '5s', sampling: 2,
+            }},
             geodata: custom ? {core} : {},
         },
     };
@@ -126,10 +167,10 @@ async function echo(sock) {
     sock.end(data);
 }
 
-async function transfer(user, reality) {
+async function transfer(user, reality, legacy = false) {
     const security = reality ? 'reality' : 'tls';
-    const port = reality ? realityPort : tlsPort;
-    const settings = {serverName: 'server.example', fingerprint: reality ? 'firefox' : 'edge'};
+    const port = realityPort;
+    const settings = {serverName: 'server.example', fingerprint: reality || legacy ? 'firefox' : 'edge'};
     if (reality) Object.assign(settings, {password: pair['Password (PublicKey)'], shortId});
     else Object.assign(settings, {disableSystemRoot: true, certificates: [{certificateFile: '/lab/ca.pem', usage: 'verify'}]});
     const client = {
@@ -171,8 +212,8 @@ async function transfer(user, reality) {
     }
 }
 
-async function start(custom, checksumMismatch = false) {
-    const params = startParams(custom);
+async function start(custom, dual = false, checksumMismatch = false) {
+    const params = startParams(custom, dual);
     if (checksumMismatch) params.xrayConfig.geodata.core = {...core, sha256: '0'.repeat(64)};
     const value = await request('xray/start', params);
     if (!value.isStarted) throw new Error('node could not start core');
@@ -212,7 +253,7 @@ async function main() {
                 await delay(100);
             }
         }
-        await start(false, true);
+        await start(false, false, true);
         assert.equal(downloads, 1);
         assert.equal(fs.existsSync('/usr/local/bin/xray-custom.staged'), false);
         assert.equal(fs.existsSync('/usr/local/bin/xray-custom'), false);
@@ -221,8 +262,7 @@ async function main() {
         await start(true);
         assert.equal(downloads, 2);
         await transfer(id, false);
-        await transfer(id, true);
-        console.log('PASS stock Go client through managed TLS and REALITY to local SOCKS egress');
+        console.log('PASS Go client through managed TLS on 443 with geoip, balancer fallback and local SOCKS');
         const other = randomUUID();
         const hashData = {vlessUuid: other};
         const name = '90002';
@@ -238,10 +278,11 @@ async function main() {
         assert.equal(drop.success, true);
         await assert.rejects(transfer(other, false), /test stream closed|reset|ECONNRESET/i);
         console.log('PASS node REST add, data, usage, delete and access rejection');
-        await start(true);
+        await start(true, true);
         assert.equal(downloads, 2);
         await transfer(id, true);
-        console.log('PASS forced restart using existing verified binary');
+        await transfer(id, false, true);
+        console.log('PASS forced restart and REALITY plus local legacy TLS on one public port');
         await start(false);
         await transfer(id, false);
         console.log('PASS restore bundled core and transfer');

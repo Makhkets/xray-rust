@@ -29,6 +29,7 @@ struct Index {
 pub struct Users {
     index: RwLock<Index>,
     default_vision: bool,
+    routed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,13 +40,30 @@ pub enum AddError {
 
 impl Users {
     pub fn new(flow: &str) -> Self {
+        Self::with_routes(flow, false)
+    }
+    pub fn with_routes(flow: &str, routed: bool) -> Self {
         Self {
+            routed,
             index: RwLock::default(),
             default_vision: flow == VISION,
         }
     }
+    // With an explicit vlessRoute policy use the same account identifier
+    // as Xray-core's validator. Preserve the full enrolled ID for management
+    // and reject any ambiguous enrolment instead of replacing another user.
+    fn account_key(&self, id: Uuid) -> Uuid {
+        if self.routed {
+            let mut raw = id.into_bytes();
+            raw[6..8].fill(0);
+            Uuid::from_bytes(raw)
+        } else {
+            id
+        }
+    }
     pub fn add(&self, c: Client) -> Result<(), AddError> {
-        if c.id.is_nil()
+        let key = self.account_key(c.id);
+        if key.is_nil()
             || c.level != 0
             || (!c.email.is_empty() && !valid_name(&c.email))
             || !matches!(c.flow.as_str(), "" | VISION)
@@ -55,14 +73,14 @@ impl Users {
         let vision = self.default_vision || c.flow == VISION;
         let mut index = self.index.write().expect("user index");
         let email_key = c.email.to_lowercase();
-        if index.by_id.contains_key(&c.id) || index.by_email.contains_key(&email_key) {
+        if index.by_id.contains_key(&key) || index.by_email.contains_key(&email_key) {
             return Err(AddError::Duplicate);
         }
         if !c.email.is_empty() {
-            index.by_email.insert(email_key, c.id);
+            index.by_email.insert(email_key, key);
         }
         index.by_id.insert(
-            c.id,
+            key,
             Arc::new(User {
                 id: c.id,
                 email: c.email,
@@ -87,7 +105,7 @@ impl Users {
             .read()
             .expect("user index")
             .by_id
-            .get(id)
+            .get(&self.account_key(*id))
             .cloned()
     }
     pub fn list(&self, email: &str) -> Vec<Arc<User>> {

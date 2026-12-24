@@ -375,7 +375,12 @@ impl RoutingService for Management {
         };
         let route = self
             .engine
-            .select(&ctx, &target, &Sniff::default())
+            .select(
+                &ctx,
+                &target,
+                &Sniff::default(),
+                c.vless_route.try_into().map_err(|_| invalid())?,
+            )
             .await
             .map_err(|_| missing())?;
         c.outbound_tag = route.tag;
@@ -421,6 +426,9 @@ impl RoutingService for Management {
             }
             if !keep("attributes") {
                 c.attributes.clear()
+            }
+            if !keep("vlessRoute") {
+                c.vless_route = 0
             }
             if !keep("outbound") {
                 c.outbound_tag.clear()

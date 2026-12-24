@@ -37,13 +37,18 @@ pub struct Tls {
     pub cipher_suites: String,
     #[serde(default, rename = "rejectUnknownSni")]
     pub reject_unknown_sni: bool,
+    // These are client share-link hints, never server transport settings.
+    #[serde(rename = "fingerprint")]
+    _client_fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Certificate {
-    pub certificate_file: PathBuf,
-    pub key_file: PathBuf,
+    pub certificate_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    pub certificate: Option<Vec<String>>,
+    pub key: Option<Vec<String>>,
     #[serde(default)]
     pub usage: String,
     #[serde(default)]
@@ -64,6 +69,10 @@ pub struct Reality {
     pub show: bool,
     #[serde(default)]
     pub max_time_diff: u64,
+    #[serde(rename = "publicKey")]
+    _client_public_key: Option<String>,
+    #[serde(rename = "fingerprint")]
+    _client_fingerprint: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -122,6 +131,7 @@ pub struct Inbound {
 }
 
 pub struct Profile {
+    pub filters: xray_core_rs::server_adapter::RouteFilters,
     pub hooks: crate::webhook::Plan,
     pub policy: crate::registry::Policy,
     pub inbounds: Vec<Inbound>,
@@ -312,6 +322,7 @@ pub fn parse_source(
             level.remove("statsUserOnline");
         }
     }
+    let mut filters = crate::route_ids::Builder::default();
     let mut rules = Vec::new();
     if let Some(list) = root
         .pointer_mut("/routing/rules")
@@ -323,6 +334,7 @@ pub fn parse_source(
             });
         }
         for r in list {
+            filters.extract(rules.len(), r)?;
             if let Some(hook) = r.as_object_mut().and_then(|o| o.remove("webhook")) {
                 hooks.register(source, rules.len(), hook)?;
             }
@@ -343,6 +355,7 @@ pub fn parse_source(
             let paths: Vec<_> = e
                 .diagnostics
                 .iter()
+                .filter(|d| d.severity == xray_config::DiagnosticSeverity::Error)
                 .take(6)
                 .filter_map(|d| d.path.as_deref())
                 .map(|p| {
@@ -375,6 +388,7 @@ pub fn parse_source(
     }
     ensure!(!core.outbounds.is_empty(), "missing outbounds");
     Ok(Profile {
+        filters: filters.finish(),
         hooks,
         inbounds,
         api,

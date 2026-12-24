@@ -26,6 +26,7 @@ pub enum Request {
     Fallback(Vec<u8>),
     Authenticated {
         user: Arc<User>,
+        wire_id: [u8; 16],
         vision: bool,
         command: Command,
     },
@@ -94,6 +95,7 @@ pub async fn read<R: AsyncRead + Unpin>(io: &mut R, users: &Users, tls13: bool) 
     };
     Ok(Request::Authenticated {
         user,
+        wire_id: id,
         vision,
         command,
     })

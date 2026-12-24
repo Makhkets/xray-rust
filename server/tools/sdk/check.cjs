@@ -3,7 +3,7 @@
 const {XtlsApi} = require('@remnawave/xtls-sdk');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const {socket, op, id} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {socket, op, id, localPort, users, active} = JSON.parse(fs.readFileSync(0, 'utf8'));
 // Same URI and abstract-address semantics as the node's app.module.ts.
 const {experimental} = require('@grpc/grpc-js');
 const {ChannelCredentials} = require('nice-grpc');
@@ -39,7 +39,29 @@ async function check() {
     const sys = await unwrap(api.stats.getSysStats());
     assert.ok(sys.uptime >= 0);
     const count = () => unwrap(api.handler.getInboundUsersCount(tag));
-    if (op === 'health') {
+    if (op === 'load' || op === 'drained') {
+        assert.equal(await count(), users);
+        assert.equal(await unwrap(api.handler.getInboundUsersCount('REALITY')), users);
+        const sample = async () => (await unwrap(api.stats.getUsersStats(true, false))).users;
+        if (op === 'drained') {
+            for (let i=0; i<100 && (await sample()).length; i++) {
+                await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            assert.equal((await sample()).length, 0);
+        } else {
+            const rows = await sample();
+            assert.equal(rows.length, active);
+            assert.equal(new Set(rows.map(r => r.userId)).size, active);
+            assert.ok(rows.every(r => r.ips.length === 1 && r.ips[0].ip === '127.0.0.2' &&
+                r.traffic.uplink === 4096 && r.traffic.downlink === 4096));
+            const usage = await unwrap(api.stats.getAllUsersStats(true));
+            assert.equal(usage.users.length, active);
+            assert.ok(usage.users.every(r => r.uplink === 4096 && r.downlink === 4096));
+            const reset = await sample();
+            assert.equal(reset.length, active);
+            assert.ok(reset.every(r => r.traffic.uplink === 0 && r.traffic.downlink === 0));
+        }
+    } else if (op === 'health') {
         assert.equal(await count(), 2);
         const info = await api.router.rawClient.listRule({});
         assert.ok(info.rules.some(item => item.ruleTag === 'mail' && item.tag === 'BLOCK'));
@@ -79,6 +101,19 @@ async function check() {
             const metric = await raw.getStats({name: prefix + '>>>traffic>>>uplink'});
             assert.ok(metric.stat.value >= 4096);
         }
+    } else if (op === 'routed') {
+        const route = id => api.router.rawClient.testRoute({
+            RoutingContext: {InboundTag: tag, Network: 2, TargetDomain: 'dest.example',
+                             TargetPort: 443, LocalIPs: [Buffer.from([127, 0, 0, 1])],
+                             LocalPort: localPort, VlessRoute: id},
+        });
+        for (const [label, expected] of [[37, 'BLOCK'], [39, 'BLOCK'], [40, 'DIRECT'],
+                                          [41, 'BLOCK'], [42, 'DIRECT'], [44, 'BLOCK']]) {
+            assert.equal((await route(label)).OutboundTag, expected);
+        }
+        await api.router.rawClient.removeRule({ruleTag: 'routeA'});
+        assert.equal((await route(38)).OutboundTag, 'DIRECT');
+        assert.equal((await route(44)).OutboundTag, 'BLOCK');
     } else if (op === 'disable-blocker') {
         const route = () => api.router.rawClient.testRoute({
             RoutingContext: {InboundTag: tag, Network: 2, TargetDomain: 'dest.example',

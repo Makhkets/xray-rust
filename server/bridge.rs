@@ -11,6 +11,9 @@ use xray_config::{ContentAttributes, InboundSniffingConfig, RouteContext};
 use xray_routing::{Target, TargetAddr};
 use xray_transport::BoxedTransportStream;
 
+/// Ordered interval starts mapped to the original rules excluded there.
+pub type RouteFilters = std::collections::BTreeMap<u16, Vec<usize>>;
+
 pub struct Engine {
     rules: outbound::server_outbound_adapter::RuleTable,
     policy: super::policy::EffectivePolicy,
@@ -23,7 +26,11 @@ pub struct Engine {
 impl Core {
     /// Start the original outbound pools, DNS, policy and observatory. The
     /// downstream server owns the external listeners and stops this core last.
-    pub async fn start_for_server(&mut self, notifications: bool) -> Result<Engine, CoreError> {
+    pub async fn start_for_server(
+        &mut self,
+        notifications: bool,
+        filters: RouteFilters,
+    ) -> Result<Engine, CoreError> {
         if !self.config.inbounds.is_empty() {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
@@ -37,6 +44,7 @@ impl Core {
             rules: outbound::server_outbound_adapter::RuleTable::new(
                 &self.outbound_router,
                 notifications,
+                filters,
             ),
             policy: super::policy::effective_policy_for_level(&self.config, Some(0)),
             router: self.outbound_router.clone(),
@@ -125,6 +133,7 @@ impl Engine {
         ctx: &RouteContext<'_>,
         original: &Target,
         sniff: &Sniff,
+        route_id: u16,
     ) -> Result<Route, CoreError> {
         let target = sniff.dial.as_ref().unwrap_or(original);
         let routed = sniff.routed.as_ref().unwrap_or(original);
@@ -135,7 +144,14 @@ impl Engine {
         };
         let (id, rule_index) = self
             .rules
-            .select(&self.router, &context, routed, target, self.dns.as_ref())
+            .select(
+                &self.router,
+                &context,
+                routed,
+                target,
+                self.dns.as_ref(),
+                route_id,
+            )
             .await?;
         let node = self
             .router

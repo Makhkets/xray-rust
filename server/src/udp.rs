@@ -93,6 +93,7 @@ impl Reader {
 
 type Key = (u16, Target);
 struct Reply {
+    _budget: tokio::sync::OwnedSemaphorePermit,
     key: Arc<Key>,
     source: Target,
     payload: Vec<u8>,
@@ -126,15 +127,27 @@ impl Session<'_> {
         let key = Arc::new(key.clone());
         let outbound = socket.clone();
         let lookup = key.clone();
+        let bytes = self.udp_bytes.clone();
         let reader = tasks.spawn(async move {
             let _slot = permit;
-            let mut buf = vec![0; 65536];
-            while let Ok((source, n)) = outbound.receive(&mut buf).await {
+            while let Ok((source, mut payload)) = outbound.receive().await {
+                // A slow reader must not pin the maximum datagram size in
+                // every queue. Drop excess UDP responses under pressure.
+                let Ok(cost) = u32::try_from(payload.capacity().max(128)) else {
+                    continue;
+                };
+                let Ok(budget) = bytes.clone().try_acquire_many_owned(cost) else {
+                    continue;
+                };
+                if payload.capacity() > payload.len().saturating_mul(2) {
+                    payload.shrink_to_fit();
+                }
                 if tx
                     .send(Reply {
+                        _budget: budget,
                         key: lookup.clone(),
                         source,
-                        payload: buf[..n].to_vec(),
+                        payload,
                     })
                     .await
                     .is_err()

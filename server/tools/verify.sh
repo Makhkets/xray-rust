@@ -47,9 +47,11 @@ cargo fmt --manifest-path server/Cargo.toml -- --check
 rustfmt --check --edition 2021 server/bridge.rs server/outbound_bridge.rs server/build.rs
 cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path server/Cargo.toml
-cargo build --locked --manifest-path server/Cargo.toml --release
+bash server/tools/build-release.sh
 bin="${CARGO_TARGET_DIR:-server/target}/release/xray-rust-server"
 "$bin" version
 timeout -k 15s 5m python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
+timeout -k 15s 5m python3 server/tools/load.py --binary "$bin" --users 10000 --active 128
+timeout -k 15s 5m python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 128
 timeout -k 15s 5m bash server/tools/node-lab/run.sh "$bin"
 sha256sum "$bin"

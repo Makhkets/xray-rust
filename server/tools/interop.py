@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -55,8 +56,8 @@ def available():
         return sock.getsockname()[1]
 
 
-def ready(child, port):
-    for _ in range(250):
+def ready(child, port, startup=10):
+    for _ in range(50 * startup):
         if child.poll() is not None:
             raise RuntimeError(f"process exited with {child.returncode} during startup")
         try:
@@ -68,11 +69,11 @@ def ready(child, port):
 
 
 @contextmanager
-def process(args, port, log, env=None):
+def process(args, port, log, env=None, startup=10):
     with open(log, "ab") as out:
         child = sp.Popen(args, stdout=out, stderr=sp.STDOUT, env=env)
         try:
-            ready(child, port)
+            ready(child, port, startup)
             yield child
             check(child.poll() is None, "process exited during test")
         finally:
@@ -200,7 +201,7 @@ class Lab:
                      streamSettings=dict(network="raw", security="reality",
                                          realitySettings=dict(show=False, xver=0, target=f"{LOCAL}:{self.tls}",
                                                               privateKey=self.secret, shortIds=[self.sid],
-                                                              serverNames=[NAME]))),
+                                                              serverNames=["", "192.0.2.1", NAME]))),
             ],
             outbounds=[dict(protocol="freedom", tag="DIRECT"), dict(protocol="blackhole", tag="BLOCK")],
             routing=dict(rules=[
@@ -226,7 +227,7 @@ class Lab:
         check(child.returncode == 0, "server failed graceful shutdown")
 
     @contextmanager
-    def client(self, mode, user=None, flow=VISION, sid=None):
+    def client(self, mode, user=None, flow=VISION, sid=None, idle=None):
         port = available()
         security = "reality" if mode == "reality" else "tls"
         settings = dict(serverName=NAME, fingerprint="edge" if mode == "tls" else "firefox")
@@ -243,6 +244,8 @@ class Lab:
                                   settings=dict(auth="noauth", udp=True, ip=LOCAL))],
                    outbounds=[dict(protocol="vless", streamSettings=stream,
                                    settings=dict(vnext=[dict(address=LOCAL, port=target, users=[entry])]))])
+        if idle is not None:
+            cfg["policy"] = {"levels": {"0": {"connIdle": idle}}}
         config = self.save(cfg, f"client-{port}.json")
         env = dict(os.environ)
         with process([self.xray, "run", "-config", config], port, self.path / "client.log", env):
@@ -289,7 +292,7 @@ class Lab:
         raise AssertionError("unauthorized exchange succeeded")
 
     def sdk(self, op, identity=""):
-        args = dict(socket=self.api, op=op, id=identity)
+        args = dict(socket=self.api, op=op, id=identity, localPort=self.tls)
         sp.run(["node", HERE / "sdk" / "check.cjs"], input=json.dumps(args), text=True, timeout=12, check=True)
 
     def dynamic(self):
@@ -315,6 +318,121 @@ class Lab:
             if port == self.tls:
                 self.sdk("add", identity)
         print("PASS Remnawave SDK add, list, traffic, online, reset, revoke, legacy IP and routing", flush=True)
+
+    def routed(self):
+        # The route label is data supplied by a client. It can select an
+        # egress in the profile and must never be treated as an access token.
+        cfg = self.profile()
+        cfg["routing"]["rules"][1:1] = [
+            dict(ruleTag="routeA", vlessRoute="37-39,41", inboundTag=["TLS"],
+                 network="tcp", localPort=str(self.tls), outboundTag="BLOCK"),
+            dict(ruleTag="routeB", vlessRoute=44, outboundTag="BLOCK"),
+        ]
+        def identity(label):
+            raw = bytearray(uuid.UUID(self.uuid).bytes)
+            raw[6:8] = struct.pack("!H", label)
+            return str(uuid.UUID(bytes=bytes(raw)))
+        config = self.save(cfg, 'route.json')
+        with process([self.server, '-config', config, '--test-loopback'], self.tls, self.log):
+            for mode in ('tls', 'reality'):
+                with self.client(mode, identity(40)) as proxy:
+                    self.exchange(proxy, True, 82021)
+                    self.datagrams(proxy)
+            with self.client('tls', identity(38)) as proxy:
+                self.negative(proxy)
+                self.datagrams(proxy)
+            with self.client('reality', identity(38)) as proxy:
+                self.exchange(proxy, False, 1207)
+            with self.client('reality', identity(44)) as proxy:
+                self.negative(proxy)
+            with self.client('tls', str(uuid.uuid4())) as proxy:
+                self.negative(proxy)
+            if self.args.sdk:
+                self.sdk('routed')
+                with self.client('tls', identity(38)) as proxy:
+                    self.exchange(proxy, True, 17623)
+                with self.client('tls', identity(44)) as proxy:
+                    self.negative(proxy)
+        cfg['inbounds'][1]['settings']['clients'].append(
+            dict(id=identity(42), flow=VISION, email='ambiguous'))
+        bad = self.save(cfg, 'ambiguous.json')
+        result = sp.run([self.server, 'run', '-test', '-config', bad], timeout=10, capture_output=True)
+        check(result.returncode == 1 and b'Duplicate' in result.stderr, 'ambiguous account accepted')
+        print('PASS vlessRoute ranges, per-inbound and network conditions, Vision, XUDP and revocation', flush=True)
+
+    def renew(self):
+        def generate(name, base):
+            key, cert = self.path / (base + '.key'), self.path / (base + '.pem')
+            sp.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
+                    'ec_paramgen_curve:secp384r1', '-nodes', '-days', '1',
+                    '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:' + name,
+                    '-keyout', key, '-out', cert], stderr=sp.DEVNULL, check=True)
+            return key, cert
+        def handshake(port, name, trust):
+            ctx = ssl.create_default_context(cafile=str(trust))
+            with ctx.wrap_socket(connect(port), server_hostname=name) as sock:
+                check(sock.getpeercert(binary_form=True) ==
+                      ssl.PEM_cert_to_DER_cert(trust.read_text()), 'wrong certificate selected')
+
+        second = 'alt.example'
+        key, pem = generate(second, 'alt')
+        new_key, new_pem = generate(NAME, 'next')
+        live_key, live_pem = self.path / 'current.key', self.path / 'current.pem'
+        shutil.copyfile(self.key, live_key)
+        shutil.copyfile(self.cert, live_pem)
+        cfg = self.profile()
+        tls = cfg['inbounds'][1]['streamSettings']['tlsSettings']
+        tls['rejectUnknownSni'] = True
+        tls['certificates'] = [
+            dict(certificateFile=str(live_pem), keyFile=str(live_key)),
+            dict(certificate=pem.read_text().splitlines(), key=key.read_text().splitlines()),
+        ]
+        config = self.save(cfg, 'multi.json')
+        args = [self.server, '-config', config, '--test-loopback']
+        with process(args, self.tls, self.log) as child:
+            handshake(self.tls, NAME, self.cert)
+            handshake(self.tls, second, pem)
+            handshake(self.reality, second, pem)
+            # Omit SNI while leaving the trust anchor enabled. The strict
+            # listener should refuse to present its default chain.
+            context = ssl.create_default_context(cafile=str(self.cert))
+            context.check_hostname = False
+            for host in (None, 'unknown.example'):
+                try:
+                    with context.wrap_socket(connect(self.tls), server_hostname=host):
+                        raise AssertionError('missing or unknown SNI accepted')
+                except ssl.SSLCertVerificationError:
+                    raise
+                except (ssl.SSLError, ConnectionResetError):
+                    pass
+            with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as active:
+                header = (b"\0" + uuid.UUID(self.plain_uuid).bytes + b"\0\x01" + struct.pack("!H", self.echo)
+                          + b"\x01" + socket.inet_aton(LOCAL))
+                active.sendall(header + b'first')
+                check(exact(active, 7) == b'\0\0first', 'TLS before renewal')
+                shutil.copyfile(new_key, live_key)
+                child.send_signal(signal.SIGHUP)
+                for _ in range(150):
+                    if 'TLS renewal failed' in self.log.read_text():
+                        break
+                    time.sleep(.025)
+                else:
+                    raise AssertionError('bad renewal not detected')
+                handshake(self.tls, NAME, self.cert)
+                shutil.copyfile(new_pem, live_pem)
+                child.send_signal(signal.SIGHUP)
+                for _ in range(150):
+                    try:
+                        handshake(self.tls, NAME, new_pem)
+                        break
+                    except ssl.SSLCertVerificationError:
+                        time.sleep(.025)
+                else:
+                    raise AssertionError('failed to renew matching key pair')
+                handshake(self.reality, second, pem)
+                active.sendall(b'still open')
+                check(exact(active, 10) == b'still open', 'renewal interrupted a connection')
+        print('PASS SNI selection, inline PEM, strict names, failed and successful reload, active stream', flush=True)
 
     def native_udp(self):
         with self.ctx.wrap_socket(connect(self.tls), server_hostname=NAME) as sock:
@@ -473,6 +591,8 @@ def main():
                     lab.dynamic()
                 lab.suite()
             lab.managed()
+            lab.renew()
+            lab.routed()
         except BaseException:
             for log in (lab.log, lab.path / "client.log"):
                 if log.exists():

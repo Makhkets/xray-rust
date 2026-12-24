@@ -19,6 +19,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 pub struct Session<'a> {
+    pub route_id: u16,
     pub hooks: Option<&'a crate::webhook::Hooks>,
     pub engine: &'a Engine,
     pub meters: &'a Meters,
@@ -29,6 +30,7 @@ pub struct Session<'a> {
     pub traffic: Traffic,
     pub test_loopback: bool,
     pub udp_slots: &'a std::sync::Arc<tokio::sync::Semaphore>,
+    pub udp_bytes: &'a std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 // Defense in depth for direct connections, including IPs returned by DNS.
@@ -71,7 +73,10 @@ impl Session<'_> {
             source: Some(self.peer),
             ..Default::default()
         };
-        let mut route = self.engine.select(&ctx, target, sniff).await?;
+        let mut route = self
+            .engine
+            .select(&ctx, target, sniff, self.route_id)
+            .await?;
         if let Some(hooks) = self.hooks {
             hooks.notify(self, target, sniff, &route)
         }
