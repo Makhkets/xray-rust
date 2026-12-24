@@ -74,3 +74,49 @@ and keep the stock core available for rollback.
 
 This package uses the repository's MPL-2.0 license. The server record
 dependency retains its [MIT notice](vendor/shoes-reality/LICENSE).
+
+## Integrating changes from the parent project
+
+Keep <code>main</code> as an upstream mirror. Work on <code>server</code>.
+After cloning the fork, run the following from the root of a clean checkout.
+
+~~~sh
+git switch server
+git config --local pull.ff only
+git config --local remote.pushDefault origin
+server/tools/sync-upstream.sh --check
+~~~
+
+The script fetches the parent main branch and prints its exact commit.
+It builds the merge in a detached worktree and runs
+[verify.sh](tools/verify.sh). If the preview succeeds, review the diff,
+then run the command it prints with <code>--apply --expect FULL_SHA</code>.
+That repeats verification and fast-forwards the local server branch only.
+A conflict, an unexpected origin for upstream, new server files in upstream,
+a failing check, or a changing local checkout prevents promotion. To exercise
+the failure paths without network access, run <code>bash server/tests/sync-upstream.sh</code>.
+
+If a dependency version changed, retry the preview with
+<code>--refresh-lock</code> and inspect the server lockfile diff carefully.
+That option applies only to the candidate. A release must build with both
+lockfiles frozen. Manual conflict resolution belongs on a separate integration
+branch followed by the same verification.
+
+A detached checkout protects Git state. It still runs build scripts from
+the parent. Use a disposable Linux build environment without production
+credentials. For an isolated runner set <code>XRAY_VERIFY_WRAPPER</code>
+to an executable that receives the absolute candidate directory followed by
+<code>bash server/tools/verify.sh</code> and propagates the check's exit status.
+The default runner executes the command in the candidate directory.
+
+Inspect the verified branch before publishing. To advance both remote refs
+together, confirm the mirror is an ancestor of your branch, then use an
+atomic non-forced push to the fork.
+
+~~~sh
+git merge-base --is-ancestor upstream/main server &&
+  git push --atomic origin server:server refs/remotes/upstream/main:refs/heads/main
+~~~
+
+No update script deploys, publishes a release or changes a node. Keep the
+prior verified commit, release checksum and stock node image for rollback.
