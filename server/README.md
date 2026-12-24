@@ -337,6 +337,13 @@ Check file-backed certificate rotation by sending SIGHUP to the core and
 opening a new verified TLS connection. If a new key pair is invalid the
 entire old set stays in service.
 
+To retain an existing dual-stack socket on Linux, set
+<code>XRAY_SERVER_DUAL_PORTS</code> to a comma-separated list such as
+<code>443,8443</code> only after checking both address families and the
+firewall. Each port must belong to exactly one wildcard IPv4 inbound.
+The default keeps the address family from the profile. Explicit IPs and
+local services cannot be widened by this option.
+
 For larger hosts, <code>XRAY_SERVER_MAX_SESSIONS</code> accepts 32768
 through 196608. It also sets the UDP association limit to one quarter
 of that value. The queued UDP byte budget stays fixed. A separate

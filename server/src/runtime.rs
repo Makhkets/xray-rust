@@ -41,6 +41,7 @@ impl Channel {
 }
 
 struct Listener {
+    dual: bool,
     http2: Option<http2::Mode>,
     input: Inbound,
     security: Security,
@@ -195,7 +196,16 @@ impl Listener {
         permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let until = tokio::time::Instant::now() + state.engine.handshake_timeout();
-        let local = stream.local_addr()?;
+        let mut local = stream.local_addr()?;
+        let mut peer = peer;
+        if self.dual {
+            if let std::net::IpAddr::V4(ip) = peer.ip().to_canonical() {
+                peer.set_ip(ip.into());
+            }
+            if let std::net::IpAddr::V4(ip) = local.ip().to_canonical() {
+                local.set_ip(ip.into());
+            }
+        }
         let peer = if self.input.stream_settings.sockopt.accept_proxy_protocol {
             timeout_at(until, crate::proxy_header::read(&mut stream, peer)).await??
         } else if peer.ip().is_loopback() {
@@ -388,8 +398,19 @@ impl Listener {
 
 impl Server {
     pub fn prepare(profile: Profile, test_loopback: bool) -> Result<Self> {
+        let ports = crate::linux::dual_ports(
+            std::env::var_os("XRAY_SERVER_DUAL_PORTS"),
+            profile
+                .inbounds
+                .iter()
+                .map(|ib| SocketAddr::new(ib.listen, ib.port)),
+        )?;
         let mut listeners = Vec::new();
         for (i, mut input) in profile.inbounds.into_iter().enumerate() {
+            let dual = ports.contains(&input.port);
+            if dual {
+                input.stream_settings.sockopt.dual_socket()?;
+            }
             let http2 = http2::Mode::parse(&input.stream_settings)?;
             let routed = !profile.filters.is_empty();
             let users = Arc::new(
@@ -411,6 +432,7 @@ impl Server {
                 .with_context(|| format!("inbounds[{i}] transport"))?;
             input.stream_settings.reality_settings = None;
             listeners.push(Arc::new(Listener {
+                dual,
                 http2,
                 input,
                 security,
@@ -445,7 +467,7 @@ impl Server {
                 listener.clone(),
                 ib.stream_settings
                     .sockopt
-                    .listen(addr)
+                    .listen(addr, listener.dual)
                     .context("bind VLESS listener")?,
             ));
             users.insert(ib.tag.clone(), listener.users.clone());

@@ -4,7 +4,8 @@ use crate::config::{FastOpen, ListenOptions};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -26,6 +27,35 @@ fn available() -> Vec<String> {
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect()
+}
+
+// Go may expose an IPv4 wildcard on both address families. Reproduce
+// that binding only for explicitly selected, unambiguous wildcard ports.
+pub(crate) fn dual_ports(
+    value: Option<std::ffi::OsString>,
+    listeners: impl Iterator<Item = SocketAddr>,
+) -> Result<BTreeSet<u16>> {
+    let mut ports = BTreeSet::new();
+    let Some(value) = value else { return Ok(ports) };
+    let value = value.to_str().context("invalid dual-stack list")?;
+    ensure!(value.len() <= 4096, "oversized dual-stack list");
+    let addrs: Vec<_> = listeners.collect();
+    for token in value.split(',') {
+        let port = token.parse::<u16>().context("invalid dual-stack port")?;
+        ensure!(
+            port != 0 && token == port.to_string() && ports.insert(port),
+            "expected unique decimal dual-stack ports"
+        );
+        let mut matches = addrs.iter().filter(|v| v.port() == port);
+        ensure!(
+            matches
+                .next()
+                .is_some_and(|v| v.ip() == Ipv4Addr::UNSPECIFIED)
+                && matches.next().is_none(),
+            "dual-stack requires an exclusive IPv4 wildcard"
+        );
+    }
+    Ok(ports)
 }
 
 impl ListenOptions {
@@ -106,8 +136,24 @@ impl ListenOptions {
         Ok(())
     }
 
-    pub(crate) fn listen(&self, addr: SocketAddr) -> Result<TcpListener> {
-        let socket = self.socket(addr.ip())?;
+    pub(crate) fn dual_socket(&self) -> Result<Socket> {
+        let socket = self.socket(Ipv6Addr::UNSPECIFIED.into())?;
+        socket.set_only_v6(false)?;
+        ensure!(!socket.only_v6()?, "dual-stack binding unavailable");
+        Ok(socket)
+    }
+
+    pub(crate) fn listen(&self, mut addr: SocketAddr, dual: bool) -> Result<TcpListener> {
+        let socket = if dual {
+            ensure!(
+                addr.ip() == Ipv4Addr::UNSPECIFIED,
+                "non-wildcard dual-stack address"
+            );
+            addr.set_ip(Ipv6Addr::UNSPECIFIED.into());
+            self.dual_socket()?
+        } else {
+            self.socket(addr.ip())?
+        };
         socket.set_nonblocking(true)?;
         socket.set_reuse_address(true)?;
         socket.bind(&addr.into())?;
@@ -136,6 +182,54 @@ mod tests {
     use socket2::SockRef;
     use tokio::net::TcpStream;
 
+    #[test]
+    fn dual_stack_never_expands_a_specific_listener() {
+        let public: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let internal: SocketAddr = "127.0.0.1:16443".parse().unwrap();
+        let ipv6: SocketAddr = "[::]:443".parse().unwrap();
+        let check = |s: &str| dual_ports(Some(s.into()), [public, internal].into_iter());
+        assert!(dual_ports(None, [public].into_iter()).unwrap().is_empty());
+        assert_eq!(check("443").unwrap(), BTreeSet::from([443]));
+        for raw in [
+            "0",
+            "0443",
+            "-1",
+            "443,443",
+            "443,16443",
+            "16443",
+            "444",
+            "443,",
+            "",
+        ] {
+            assert!(check(raw).is_err());
+        }
+        assert!(dual_ports(Some("443".into()), [public, ipv6].into_iter()).is_err());
+    }
+
+    #[tokio::test]
+    async fn optional_dual_socket_accepts_both_families_in_isolation() {
+        if nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .any(|a| a.interface_name != "lo")
+        {
+            return;
+        }
+        let options = ListenOptions::default();
+        let listener = options
+            .listen((Ipv4Addr::UNSPECIFIED, 0).into(), true)
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in [
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            IpAddr::from(Ipv6Addr::LOCALHOST),
+        ] {
+            let _client = TcpStream::connect((ip, port)).await.unwrap();
+            let (socket, peer) = listener.accept().await.unwrap();
+            assert_eq!(socket.local_addr().unwrap().ip().to_canonical(), ip);
+            assert_eq!(peer.ip().to_canonical(), ip);
+        }
+    }
+
     #[tokio::test]
     async fn accepted_socket_inherits_the_listener_policy() {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -147,7 +241,7 @@ mod tests {
             tcp_keep_alive_interval: Some(27),
             ..Default::default()
         };
-        let listener = opts.listen(addr).unwrap();
+        let listener = opts.listen(addr, false).unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
