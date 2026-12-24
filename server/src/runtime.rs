@@ -455,7 +455,15 @@ impl Server {
         })
     }
 
-    pub async fn run(mut self, stop: CancellationToken) -> Result<()> {
+    pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        self.run_mixed(stop, None).await
+    }
+
+    pub async fn run_mixed(
+        mut self,
+        stop: CancellationToken,
+        plan: Option<crate::compat::Plan>,
+    ) -> Result<()> {
         crate::egress::check_sources(&self.egress, self.test_loopback)?;
         let started = Instant::now();
         let mut users = BTreeMap::new();
@@ -498,11 +506,20 @@ impl Server {
             test_loopback: self.test_loopback,
         });
         let mut tasks = JoinSet::new();
+        let peer = if let Some(plan) = plan {
+            let running = plan.start().await?;
+            let peer = running.peer.clone();
+            tasks.spawn(running.watch(stop.clone()));
+            Some(peer)
+        } else {
+            None
+        };
         for (listener, socket) in sockets {
             tasks.spawn(listener.serve(socket, state.clone(), stop.clone()));
         }
         if let Some((services, socket)) = api {
             let management = Management {
+                peer,
                 hooks: state.hooks.clone(),
                 engine,
                 users: Arc::new(users),

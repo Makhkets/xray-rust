@@ -12,6 +12,7 @@ case "$version" in
     3.4.6) digest=b39d118e07e31cff2e2396f8d635aebddc10d05057938f09eb6e7a398c55ae59 ;;
     3.4.5) digest=dada5476e1f5a48cd72cc1f3e587c698e4ff9c9d2285e0d9884a68d74d967229 ;;
     3.4.4) digest=8185ac6fc87319cfe8c72de8756476f37140b6cfbb4426f313876c30b818f015 ;;
+    3.4.3) digest=793f4ac52289f680ea2b12be8047e93f68b710c22ca93b52b9448a6fef7eaaa6 ;;
     3.4.1) digest=c6e9c0851ac725b75a26bdc5b6208980a49ae65a7d605ab96a5ad1732ea4df1f ;;
     *) echo "Unsupported node image" >&2; exit 1 ;;
 esac

@@ -16,6 +16,7 @@ TCP Fast Open, IP source binding and port-only re-dispatch. Upgrading
 the source tree does not replace a running executable. Match each
 binary to the documentation from its own tag. Version 0.1.2 accepts
 multi-record ClientHello messages and adds host-side capacity settings.
+Version 0.1.3 adds an opt-in [mixed profile](#mixed-profile) mode.
 
 ## Build and test
 
@@ -32,6 +33,7 @@ cargo test --locked --manifest-path server/Cargo.toml
 bash server/tools/build-release.sh
 npm ci --prefix server/tools/sdk --ignore-scripts --no-audit --no-fund
 python3 server/tools/interop.py --binary server/target/release/xray-rust-server --sdk --stress 60
+python3 server/tools/mixed-interop.py --binary server/target/release/xray-rust-server
 ~~~
 
 The release script strips symbols and checks for embedded local build paths.
@@ -370,11 +372,34 @@ Cloudflare and example.com. It does not read live subscriptions.
 python3 server/tools/egress.py --public-https --binary "$bin"
 ~~~
 
+## Mixed profile
+
+The default server only accepts VLESS. For an existing managed node that
+also serves SS2022 TCP+UDP or Hysteria 2, version 0.1.3 can run the
+previous Go Xray as a local helper. The Rust process owns the VLESS
+listeners, the node API and user statistics. The helper owns only the
+additional listeners. It uses a private Unix socket, receives its profile
+through a pipe and stops with its supervisor. Losing the helper stops the
+server so that the node cannot silently lose a protocol.
+
+Set both <code>XRAY_SERVER_COMPAT_XRAY</code> (an absolute, read-only path
+to the trusted Go executable) and <code>XRAY_SERVER_COMPAT_SHA256</code>
+(its independently verified lowercase checksum). Keep both outside the
+panel profile. Use a separate bind for the helper. Never point it at the
+Rust binary. This mode requires the managed Handler and Stats services.
+
+Supported additions are one Shadowsocks 2022 listener using
+<code>2022-blake3-aes-256-gcm</code> and a nonempty multi-user list,
+and one Hysteria 2 listener with TLS. Routing is static in mixed mode.
+Each process maintains its own balancer and probes. Webhooks and live
+rule removal require a different configuration. Check all transports,
+user updates, usage and public exits before confirming a trial.
+
 ## Limits
 
 This is a candidate for isolated integration tests. A successful config check
 alone does not demonstrate feature parity or production reliability. VLESS
-encryption, reverse mode, general TCP Mux, Shadowsocks and Hysteria listeners,
+encryption, reverse mode, general TCP Mux, native Shadowsocks and Hysteria listeners,
 arbitrary fallback destinations, public PROXY listeners and dynamic creation of
 listeners are outside this package. The HTTP/2 adapter bounds gRPC
 messages at 256 KiB and accepts simple service and method paths.

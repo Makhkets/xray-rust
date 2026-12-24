@@ -1,5 +1,6 @@
 //! The subset of the Xray management contract used by remnanode. Never bind
 //! a network port. Limit the abstract Unix socket to root and the service UID.
+use crate::compat;
 use crate::config::{Client, VISION};
 use crate::handler::{
     self as h,
@@ -44,6 +45,7 @@ pub struct Services {
 
 #[derive(Clone)]
 pub struct Management {
+    pub peer: Option<compat::Peer>,
     pub hooks: Option<Arc<crate::webhook::Hooks>>,
     pub engine: Arc<Engine>,
     pub users: Arc<BTreeMap<String, Arc<Users>>>,
@@ -62,6 +64,29 @@ fn missing() -> Status {
 const VLESS: &str = "xray.proxy.vless.Account";
 
 impl Management {
+    fn helper(&self, tag: &str) -> Option<&compat::Peer> {
+        self.peer.as_ref().filter(|v| v.owns(tag))
+    }
+
+    async fn addresses(
+        &self,
+        req: s::GetStatsRequest,
+    ) -> Result<std::collections::HashMap<String, i64>, Status> {
+        let current = self.meters.ips(&req.name);
+        let Some(peer) = &self.peer else {
+            return current.ok_or_else(missing);
+        };
+        let other = compat::optional(peer.stats().get_stats_online_ip_list(req).await)?;
+        if current.is_none() && other.is_none() {
+            return Err(missing());
+        }
+        let mut all = current.unwrap_or_default();
+        if let Some(other) = other {
+            compat::ips(&mut all, other.ips);
+        }
+        Ok(all)
+    }
+
     fn users(&self, tag: &str) -> Result<&Users, Status> {
         self.users.get(tag).map(AsRef::as_ref).ok_or_else(missing)
     }
@@ -127,6 +152,13 @@ impl HandlerService for Management {
         &self,
         req: Request<h::AlterInboundRequest>,
     ) -> Reply<h::AlterInboundResponse> {
+        if let Some(peer) = self.helper(&req.get_ref().tag) {
+            return peer
+                .handler()
+                .alter_inbound(req.into_inner())
+                .await
+                .map_err(compat::status);
+        }
         let req = req.into_inner();
         let users = self.users(&req.tag)?;
         let op = req.operation.ok_or_else(invalid)?;
@@ -179,6 +211,13 @@ impl HandlerService for Management {
         &self,
         req: Request<h::GetInboundUserRequest>,
     ) -> Reply<h::GetInboundUserResponse> {
+        if let Some(peer) = self.helper(&req.get_ref().tag) {
+            return peer
+                .handler()
+                .get_inbound_users(req.into_inner())
+                .await
+                .map_err(compat::status);
+        }
         let req = req.into_inner();
         let users = self
             .users(&req.tag)?
@@ -210,6 +249,13 @@ impl HandlerService for Management {
         &self,
         req: Request<h::GetInboundUserRequest>,
     ) -> Reply<h::GetInboundUsersCountResponse> {
+        if let Some(peer) = self.helper(&req.get_ref().tag) {
+            return peer
+                .handler()
+                .get_inbound_users_count(req.into_inner())
+                .await
+                .map_err(compat::status);
+        }
         Ok(Response::new(h::GetInboundUsersCountResponse {
             count: self.users(&req.get_ref().tag)?.count() as i64,
         }))
@@ -222,6 +268,7 @@ impl HandlerService for Management {
             inbounds: self
                 .users
                 .keys()
+                .chain(self.peer.iter().flat_map(|p| p.tags()))
                 .map(|tag| h::Inbound { tag: tag.clone() })
                 .collect(),
         }))
@@ -232,19 +279,24 @@ impl HandlerService for Management {
 impl StatsService for Management {
     async fn get_stats(&self, req: Request<s::GetStatsRequest>) -> Reply<s::GetStatsResponse> {
         let req = req.into_inner();
-        let stat = self
-            .meters
-            .query(&req.name, req.reset, true)
-            .pop()
-            .ok_or_else(missing)?;
+        let mut other = None;
+        if let Some(peer) = &self.peer {
+            other =
+                compat::optional(peer.stats().get_stats(req.clone()).await)?.and_then(|v| v.stat);
+        }
+        let mut local = self.meters.query(&req.name, req.reset, true);
+        if let Some(row) = other {
+            local = compat::counters(local.into_iter().chain([row]));
+        }
+        let stat = local.pop().ok_or_else(missing)?;
         Ok(Response::new(s::GetStatsResponse { stat: Some(stat) }))
     }
     async fn get_stats_online(
         &self,
         req: Request<s::GetStatsRequest>,
     ) -> Reply<s::GetStatsResponse> {
-        let name = req.into_inner().name;
-        let value = self.meters.ips(&name).ok_or_else(missing)?.len() as i64;
+        let name = req.get_ref().name.clone();
+        let value = self.addresses(req.into_inner()).await?.len() as i64;
         Ok(Response::new(s::GetStatsResponse {
             stat: Some(s::Stat { name, value }),
         }))
@@ -254,9 +306,19 @@ impl StatsService for Management {
         req: Request<s::QueryStatsRequest>,
     ) -> Reply<s::QueryStatsResponse> {
         let req = req.into_inner();
-        Ok(Response::new(s::QueryStatsResponse {
-            stat: self.meters.query(&req.pattern, req.reset, false),
-        }))
+        let local = || self.meters.query(&req.pattern, req.reset, false);
+        let stat = if let Some(peer) = &self.peer {
+            let other = peer
+                .stats()
+                .query_stats(req.clone())
+                .await
+                .map_err(compat::status)?
+                .into_inner();
+            compat::counters(local().into_iter().chain(other.stat))
+        } else {
+            local()
+        };
+        Ok(Response::new(s::QueryStatsResponse { stat }))
     }
     async fn get_sys_stats(&self, _: Request<s::SysStatsRequest>) -> Reply<s::SysStatsResponse> {
         let status = tokio::fs::read_to_string("/proc/self/status")
@@ -284,26 +346,47 @@ impl StatsService for Management {
         &self,
         req: Request<s::GetStatsRequest>,
     ) -> Reply<s::GetStatsOnlineIpListResponse> {
-        let name = req.into_inner().name;
-        let ips = self.meters.ips(&name).ok_or_else(missing)?;
+        let name = req.get_ref().name.clone();
+        let ips = self.addresses(req.into_inner()).await?;
         Ok(Response::new(s::GetStatsOnlineIpListResponse { name, ips }))
     }
     async fn get_all_online_users(
         &self,
         _: Request<s::GetAllOnlineUsersRequest>,
     ) -> Reply<s::GetAllOnlineUsersResponse> {
-        Ok(Response::new(s::GetAllOnlineUsersResponse {
-            users: self.meters.online_users(),
-        }))
+        let mut users = self.meters.online_users();
+        if let Some(peer) = &self.peer {
+            users.extend(
+                peer.stats()
+                    .get_all_online_users(s::GetAllOnlineUsersRequest {})
+                    .await
+                    .map_err(compat::status)?
+                    .into_inner()
+                    .users,
+            );
+            users.sort_unstable();
+            users.dedup();
+        }
+        Ok(Response::new(s::GetAllOnlineUsersResponse { users }))
     }
     async fn get_users_stats(
         &self,
         req: Request<s::GetUsersStatsRequest>,
     ) -> Reply<s::GetUsersStatsResponse> {
         let req = req.into_inner();
-        Ok(Response::new(s::GetUsersStatsResponse {
-            users: self.meters.active(req.include_traffic, req.reset),
-        }))
+        let local = || self.meters.active(req.include_traffic, req.reset);
+        let users = if let Some(peer) = &self.peer {
+            let other = peer
+                .stats()
+                .get_users_stats(req)
+                .await
+                .map_err(compat::status)?
+                .into_inner();
+            compat::users(local().into_iter().chain(other.users))
+        } else {
+            local()
+        };
+        Ok(Response::new(s::GetUsersStatsResponse { users }))
     }
 }
 
@@ -328,6 +411,11 @@ impl RoutingService for Management {
         &self,
         req: Request<r::RemoveRuleRequest>,
     ) -> Reply<r::RemoveRuleResponse> {
+        if self.peer.is_some() {
+            return Err(Status::unimplemented(
+                "reload the complete mixed profile to change routes",
+            ));
+        }
         let tag = &req.get_ref().rule_tag;
         if tag.is_empty() {
             return Err(invalid());

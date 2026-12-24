@@ -58,6 +58,8 @@ bin="${CARGO_TARGET_DIR:-server/target}/release/xray-rust-server"
 "$bin" version
 "$bin" platform
 timeout -k 15s 5m python3 server/tools/interop.py --binary "$bin" --sdk --stress 24
+timeout -k 15s 3m python3 server/tools/mixed-interop.py --binary "$bin" --stock
+timeout -k 15s 3m python3 server/tools/mixed-interop.py --binary "$bin"
 timeout -k 15s 5m python3 server/tools/load.py --binary "$bin" --users 10000 --active 128
 timeout -k 15s 5m python3 server/tools/vision-load.py --binary "$bin" --mode reality --active 128
 for version in 3.4.6 3.4.5 3.4.4 3.4.1; do

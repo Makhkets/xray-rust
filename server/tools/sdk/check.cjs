@@ -79,6 +79,41 @@ async function check() {
         const entry = data.users.find(item => item.username === username);
         assert.equal(entry.protocol, 'vless');
         assert.ok(entry.vless.id === id);
+    } else if (op === 'mixed-add' || op === 'mixed-remove') {
+        const add = op === 'mixed-add';
+        if (add) {
+            await unwrap(api.handler.addShadowsocks2022User({tag: 'SS', username, key: id.key, level: 0}));
+            await unwrap(api.handler.addHysteriaUser({tag: 'HY', username, uuid: id.uuid, level: 0}));
+        }
+        for (const tag of ['SS', 'HY']) {
+            if (!add) await unwrap(api.handler.removeUser(tag, username));
+            assert.equal(await unwrap(api.handler.getInboundUsersCount(tag)), add ? 2 : 1);
+            // The SDK's list decoder does not know Hysteria account types.
+            const listed = await api.handler.rawClient.getInboundUsers({tag});
+            assert.equal(listed.users.some(user => user.email === username), add);
+        }
+    } else if (op === 'mixed-stats') {
+        const name = 'user>>>' + username + '>>>online';
+        const raw = api.stats.rawClient;
+        const online = await raw.getAllOnlineUsers({});
+        assert.equal(online.users.filter(key => key === name).length, 1);
+        const seen = await raw.getStatsOnlineIpList({name});
+        assert.equal(Object.keys(seen.ips).length, 1);
+        const checkUsage = async (reset, desired) => {
+            const {users} = await unwrap(api.stats.getUsersStats(true, reset));
+            const matches = users.filter(row => row.userId === username);
+            assert.equal(matches.length, 1);
+            assert.equal(matches[0].ips.length, 1);
+            assert.deepEqual(matches[0].traffic, {uplink: desired, downlink: desired});
+        };
+        await checkUsage(false, id);
+        const usage = await unwrap(api.stats.getAllUsersStats(false));
+        const matches = usage.users.filter(row => row.username === username);
+        assert.equal(matches.length, 1);
+        assert.equal(matches[0].uplink, id);
+        assert.equal(matches[0].downlink, id);
+        await checkUsage(true, id);
+        await checkUsage(false, 0);
     } else if (op === 'stats') {
         const name = 'user>>>' + username + '>>>online';
         const raw = api.stats.rawClient;
