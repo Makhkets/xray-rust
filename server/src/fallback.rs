@@ -230,6 +230,14 @@ impl Plan {
         }
     }
 
+    pub(crate) fn local_service(&self) -> bool {
+        match &self.destination {
+            Destination::Unix(_) => true,
+            Destination::Separate(addr) => addr.ip().is_loopback(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn port(&self) -> u16 {
         match self.destination {
             Destination::Paired(a) | Destination::Separate(a) => a.port(),

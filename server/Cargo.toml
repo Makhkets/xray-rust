@@ -4,7 +4,7 @@ exclude = ["vendor/shoes-reality"]
 
 [package]
 name = "xray-rust-server"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.96"
 license = "MPL-2.0"
@@ -26,7 +26,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-nix = { version = "0.31", default-features = false, features = ["socket", "net"] }
+nix = { version = "0.31", default-features = false, features = ["socket", "net", "resource"] }
 prost = "0.14"
 rustls = {version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"]}
 serde = {version = "1", features = ["derive"]}

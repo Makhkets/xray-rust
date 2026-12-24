@@ -8,6 +8,7 @@ use crate::security::{Accepted, Security};
 use crate::vless::{self, Command, Request};
 use crate::wire_io::Carrier;
 use anyhow::{anyhow, bail, Context, Result};
+use nix::sys::resource::{getrlimit, Resource};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,7 @@ struct Listener {
 }
 
 pub struct Server {
+    capacity: Capacity,
     egress: xray_core_rs::server_adapter::Egress,
     filters: xray_core_rs::server_adapter::RouteFilters,
     hooks: crate::webhook::Plan,
@@ -56,6 +58,49 @@ pub struct Server {
     meters: Arc<Meters>,
     rules: Vec<(String, String)>,
     test_loopback: bool,
+}
+
+#[derive(Debug)]
+struct Capacity {
+    sessions: usize,
+    local_tls: usize,
+}
+
+impl Capacity {
+    fn read() -> Result<Self> {
+        let sessions = std::env::var_os("XRAY_SERVER_MAX_SESSIONS");
+        let local = std::env::var_os("XRAY_SERVER_LOCAL_TLS_SESSIONS");
+        let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE)?;
+        Self::checked(sessions.as_deref(), local.as_deref(), soft)
+    }
+
+    fn checked(
+        sessions: Option<&std::ffi::OsStr>,
+        local_tls: Option<&std::ffi::OsStr>,
+        nofile: u64,
+    ) -> Result<Self> {
+        fn limit(raw: Option<&std::ffi::OsStr>, default: usize, max: usize) -> Result<usize> {
+            let Some(value) = raw else { return Ok(default) };
+            let s = value.to_str().context("invalid connection limit")?;
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid connection limit")
+            }
+            let n = s.parse().context("invalid connection limit")?;
+            if !(default..=max).contains(&n) {
+                bail!("connection limit out of range")
+            }
+            Ok(n)
+        }
+        let sessions = limit(sessions, 32768, 196608)?;
+        let local_tls = limit(local_tls, 256, sessions.min(65536))?;
+        if (sessions > 32768 || local_tls > 256) && nofile < 4 * sessions as u64 + 2048 {
+            bail!("file descriptor limit too low for the requested capacity")
+        }
+        Ok(Self {
+            sessions,
+            local_tls,
+        })
+    }
 }
 
 type Peers = Mutex<HashMap<(SocketAddr, SocketAddr), SocketAddr>>;
@@ -70,6 +115,7 @@ struct State {
     sessions: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
     separate_tls: Arc<Semaphore>,
+    local_tls: Arc<Semaphore>,
     peers: Peers,
     test_loopback: bool,
 }
@@ -96,7 +142,12 @@ impl State {
         prefix: &[u8],
     ) -> Result<()> {
         let Some(target) = plan.paired() else {
-            let _slot = self.separate_tls.clone().try_acquire_owned()?;
+            let limit = if plan.local_service() {
+                &self.local_tls
+            } else {
+                &self.separate_tls
+            };
+            let _slot = limit.clone().try_acquire_owned()?;
             if let Some(site) = plan.site() {
                 let service = site.connect(peer, socket.local_addr()?).await?;
                 return plan.relay(&self.engine, socket, service, prefix).await;
@@ -369,6 +420,7 @@ impl Server {
         let core = crate::egress::prepare_core(profile.core, &profile.egress)
             .map_err(|_| anyhow!("invalid upstream core configuration"))?;
         Ok(Self {
+            capacity: Capacity::read()?,
             egress: profile.egress,
             filters: profile.filters,
             core,
@@ -412,13 +464,14 @@ impl Server {
             hooks: self.hooks.spawn(stop.clone()),
             engine: engine.clone(),
             meters: self.meters.clone(),
-            udp_slots: Arc::new(Semaphore::new(8192)),
+            udp_slots: Arc::new(Semaphore::new(self.capacity.sessions / 4)),
             udp_bytes: Arc::new(Semaphore::new(16 * 1024 * 1024)),
             http_bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             websocket_slots: Arc::new(Semaphore::new(crate::websocket::MAX_CONNECTIONS)),
-            sessions: Arc::new(Semaphore::new(32768)),
+            sessions: Arc::new(Semaphore::new(self.capacity.sessions)),
             handshakes: Arc::new(Semaphore::new(1024)),
             separate_tls: Arc::new(Semaphore::new(256)),
+            local_tls: Arc::new(Semaphore::new(self.capacity.local_tls)),
             peers: Default::default(),
             test_loopback: self.test_loopback,
         });
@@ -481,6 +534,21 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_is_opt_in_bounded_and_checked_before_startup() {
+        let d = Capacity::checked(None, None, 1024).unwrap();
+        assert_eq!((d.sessions, d.local_tls), (32768, 256));
+        let big = Some(std::ffi::OsStr::new("196608"));
+        let local = Some(std::ffi::OsStr::new("32768"));
+        assert!(Capacity::checked(big, None, 524288).is_err());
+        assert!(Capacity::checked(None, local, 1024).is_err());
+        assert!(Capacity::checked(None, big, 1048576).is_err());
+        assert!(Capacity::checked(big, local, 1048576).is_ok());
+        for value in ["", "+32768", "0", "32767", "196609", "40960 ", "nan"] {
+            assert!(Capacity::checked(Some(value.as_ref()), None, u64::MAX).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn handshake_capacity_waits_for_release_and_obeys_shutdown() {

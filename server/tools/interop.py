@@ -978,6 +978,22 @@ class Lab:
                 probe.shutdown()
                 worker.join(3)
 
+    def legacy_ip(self):
+        opts = [self.server, "run", "--test-loopback", "-config", self.save(self.cfg, "legacy.json")]
+        denied = dict(os.environ, XRAY_SERVER_LEGACY_IPV4="192.0.2.2")
+        check(sp.run(opts + ["-test"], env=denied, capture_output=True, timeout=10).returncode != 0,
+              "unknown legacy address accepted")
+        env = dict(os.environ, XRAY_SERVER_LEGACY_IPV4="192.0.2.1")
+        with process(opts, self.tls, self.log, env):
+            with self.client("reality", server_name="192.0.2.1") as port:
+                self.exchange(port, True, 8192)
+                self.datagrams(port)
+            for args in (dict(server_name="unknown.example"),
+                         dict(server_name="192.0.2.1", sid=secrets.token_hex(8))):
+                with self.client("reality", **args) as port:
+                    self.negative(port)
+        print("PASS host opt-in for missing SNI, unrelated names and wrong IDs denied", flush=True)
+
     def suite(self):
         self.native_udp()
         for port in (self.tls, self.reality):
@@ -1001,6 +1017,16 @@ class Lab:
         with self.client("tls", self.plain_uuid, "") as proxy:
             self.exchange(proxy, False, 30011)
         print("PASS plain VLESS over TLS", flush=True)
+        # A standards-compliant ClientHello may span multiple TLS records.
+        split = dict(finalmask=dict(tcp=[dict(type="fragment",
+                     settings=dict(packets="tlshello", length="256-320", delay="0"))]))
+        for mode in ("reality", "legacy"):
+            with self.client(mode, transport=split) as proxy:
+                self.exchange(proxy, True, 32769)
+                self.datagrams(proxy)
+        print("PASS multi-record ClientHello on REALITY and the TLS fallback", flush=True)
+        with self.client("reality", server_name="192.0.2.1") as proxy:
+            self.negative(proxy)
         for mode, opts in (("tls", dict(user=str(uuid.uuid4()))), ("tls", dict(flow="")),
                            ("reality", dict(sid=secrets.token_hex(8)))):
             with self.client(mode, **opts) as proxy:
@@ -1043,6 +1069,7 @@ def main():
                 if args.sdk:
                     lab.dynamic()
                 lab.suite()
+            lab.legacy_ip()
             lab.managed()
             lab.renew()
             lab.routed()

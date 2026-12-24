@@ -168,8 +168,7 @@ fn load_tls(cfg: &Tls, network: &str) -> Result<Arc<ServerConfig>> {
 
 fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
     // Existing mixed profiles may also list legacy IP literals and an
-    // empty string. Neither is a DNS SNI or a wildcard. An exclusively
-    // unnamed legacy listener needs explicit local site authorization.
+    // empty string. Neither is a DNS SNI or a wildcard.
     let mut names = Vec::new();
     for host in &cfg.server_names {
         if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
@@ -193,10 +192,26 @@ fn load_reality(cfg: &Reality, h2: bool) -> Result<Security> {
         names.push(String::new());
         name.clone()
     } else {
-        names
+        let name = names
             .first()
             .context("explicit REALITY DNS names required")?
-            .clone()
+            .clone();
+        // A client using an IP literal normally omits SNI. Enable that
+        // exact case only on an opted-in host with its own local TLS
+        // listener. Never treat a missing SNI as an arbitrary DNS name.
+        if !h2 && target.paired().is_some() {
+            if let Some(ip) = std::env::var_os("XRAY_SERVER_LEGACY_IPV4") {
+                let ip = ip.to_str().context("invalid legacy IPv4")?;
+                ensure!(
+                    ip.parse::<std::net::Ipv4Addr>().is_ok()
+                        && cfg.server_names.iter().any(|entry| entry == ip)
+                        && cfg.server_names.iter().any(String::is_empty),
+                    "legacy IPv4 and empty name must both be explicit"
+                );
+                names.push(String::new());
+            }
+        }
+        name
     };
     let private_key = shoes_reality::decode_private_key(&cfg.private_key)
         .map_err(|_| anyhow::anyhow!("invalid REALITY key"))?;
@@ -285,8 +300,8 @@ impl Security {
                 names,
                 target,
             } => {
-                let prefix = read_first(&mut socket).await?;
-                let hello = hello_name(&prefix);
+                let first = read_first(&mut socket).await?;
+                let hello = hello_name(first.record());
                 let auth = hello.as_ref().and_then(|(host, offers_h2)| {
                     if template.h2 && !*offers_h2 {
                         return None;
@@ -299,7 +314,7 @@ impl Security {
                         cfg.dest = NetLocation::new(Address::Hostname(host.clone()), target.port());
                     }
                     let mut conn = RealityServerConnection::new(cfg).ok()?;
-                    conn.validate_client_hello(&prefix).ok()?;
+                    conn.validate_client_hello(first.record()).ok()?;
                     Some(conn)
                 });
                 let Some(mut conn) = auth else {
@@ -307,7 +322,7 @@ impl Security {
                     return Ok(Accepted::Legacy {
                         socket,
                         target: target.clone(),
-                        prefix,
+                        prefix: first.wire,
                     });
                 };
                 conn.build_server_response(Vec::new())?;

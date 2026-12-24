@@ -28,15 +28,65 @@ fn record_size(header: &[u8]) -> io::Result<usize> {
     Ok(size + HEADER)
 }
 
-pub async fn read_first(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+async fn handshake_record(socket: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; HEADER];
     socket.read_exact(&mut bytes).await?;
     if bytes[0] != 22 {
         return Err(ErrorKind::InvalidData.into());
     }
-    bytes.resize(record_size(&bytes)?, 0);
+    let size = record_size(&bytes)?;
+    if size == HEADER || size > HEADER + CHUNK {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    bytes.resize(size, 0);
     socket.read_exact(&mut bytes[HEADER..]).await?;
     Ok(bytes)
+}
+
+/// Keep the exact TLS records for the fallback. The server library accepts
+/// one complete ClientHello, which can span several plaintext records.
+pub struct FirstFlight {
+    pub wire: Vec<u8>,
+    joined: Option<Vec<u8>>,
+}
+
+impl FirstFlight {
+    pub fn record(&self) -> &[u8] {
+        self.joined.as_deref().unwrap_or(&self.wire)
+    }
+}
+
+pub async fn read_first(socket: &mut (impl AsyncRead + Unpin)) -> io::Result<FirstFlight> {
+    let mut flight = FirstFlight {
+        wire: handshake_record(socket).await?,
+        joined: None,
+    };
+    // At least one byte per record, at most one plaintext record's worth
+    // of handshake bytes. The outer handshake deadline covers all reads.
+    loop {
+        let body = &flight.record()[HEADER..];
+        if body[0] != 1 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if body.len() >= 4 {
+            let size = 4 + u32::from_be_bytes([0, body[1], body[2], body[3]]) as usize;
+            if size > CHUNK || body.len() > size {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if body.len() == size {
+                return Ok(flight);
+            }
+        }
+        let next = handshake_record(socket).await?;
+        let size = body.len() + next.len() - HEADER;
+        if size > CHUNK {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let joined = flight.joined.get_or_insert_with(|| flight.wire.clone());
+        joined[3..5].copy_from_slice(&(size as u16).to_be_bytes());
+        joined.extend_from_slice(&next[HEADER..]);
+        flight.wire.extend_from_slice(&next);
+    }
 }
 
 impl Record {
@@ -341,6 +391,42 @@ impl VisionStreamIo for Carrier {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn record(b: &[u8]) -> Vec<u8> {
+        let mut r = vec![22, 3, 1];
+        r.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        r.extend_from_slice(b);
+        r
+    }
+
+    #[tokio::test]
+    async fn split_header_and_body_preserve_wire_and_leave_the_next_record_unread() {
+        let msg = b"\x01\x00\x00\x05hello";
+        for width in 1..=msg.len() {
+            let wire: Vec<_> = msg.chunks(width).flat_map(record).collect();
+            let more = [wire.as_slice(), b"tail"].concat();
+            let mut socket = more.as_slice();
+            let flight = read_first(&mut socket).await.unwrap();
+            assert_eq!(flight.record(), record(msg));
+            assert_eq!(flight.wire, wire);
+            assert_eq!(socket, b"tail");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_truncated_oversize_and_interleaved_records() {
+        for data in [
+            record(b""),
+            record(b"\x01\0"),
+            record(b"\x01\0\x40\0"),
+            record(b"\x01\0\0\x01ab"),
+            [record(b"\x01\0\0\x01"), vec![23, 3, 3, 0, 1, 0]].concat(),
+        ] {
+            assert!(read_first(&mut data.as_slice()).await.is_err());
+        }
+    }
+
     #[test]
     fn bounded_records() {
         assert_eq!(super::record_size(&[22, 3, 1, 1, 0]).unwrap(), 261);

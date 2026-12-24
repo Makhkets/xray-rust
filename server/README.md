@@ -14,7 +14,8 @@ Release 0.1.0 uses in-process TLS targets only. Version 0.1.1 adds
 WebSocket over TLS, opt-in separate TLS services, local PROXY listeners,
 TCP Fast Open, IP source binding and port-only re-dispatch. Upgrading
 the source tree does not replace a running executable. Match each
-binary to the documentation from its own tag.
+binary to the documentation from its own tag. Version 0.1.2 accepts
+multi-record ClientHello messages and adds host-side capacity settings.
 
 ## Build and test
 
@@ -201,6 +202,14 @@ configuration. Use a valid local certificate and explicit DNS name.
 An existing RAW TLS wildcard listener of the same address family can
 also accept that loopback connection. Keep internal sites on loopback.
 
+An existing RAW client configured with an IP literal can send an empty
+SNI. To opt in on a paired TLS listener, set
+<code>XRAY_SERVER_LEGACY_IPV4</code> on the host. The server name list
+must include that literal IPv4 address, an empty entry and a DNS name.
+This only enables absent SNI. It cannot verify the address the client
+typed. Unlisted DNS names are still rejected for REALITY. No key or
+short ID checks change. Prefer an explicit DNS name for new clients.
+
 An older gRPC listener bound to loopback can specify a single empty
 short ID. Go encodes this as eight zero bytes. The library still checks
 the full ID. This form is rejected on publicly bound, RAW and other
@@ -242,7 +251,7 @@ Without an exact match the server rejects the profile before listening.
   sites with an explicit host variable
   <code>XRAY_SERVER_LEGACY_CERT_NAME</code> containing the site's DNS
   name. Only an absent SNI matches this legacy input. A named client
-  cannot use it, and an empty element in a mixed list grants no access.
+  cannot use it. An empty element in a mixed list is ignored by default.
   Keep named listeners for all new connections. The same REALITY library
   validates the client in both cases.
 
@@ -317,7 +326,7 @@ labels cannot authorize access. Users differing only in those bytes
 are rejected in that mode. With no such rule the full UUID is required.
 At most 129 interval starts can be compiled per profile.
 
-The server bounds concurrent accepted sockets at 32768, handshakes at
+The defaults bound concurrent accepted sockets at 32768, handshakes at
 1024 and outgoing UDP associations at 8192, with a 16 MiB budget for
 queued UDP payloads. While handshakes are full each listener waits with
 at most one pending socket. The TCP listen queue requests 65535 slots,
@@ -327,6 +336,18 @@ registries, DNS and egress routes. Watch failures and memory headroom.
 Check file-backed certificate rotation by sending SIGHUP to the core and
 opening a new verified TLS connection. If a new key pair is invalid the
 entire old set stays in service.
+
+For larger hosts, <code>XRAY_SERVER_MAX_SESSIONS</code> accepts 32768
+through 196608. It also sets the UDP association limit to one quarter
+of that value. The queued UDP byte budget stays fixed. A separate
+loopback or Unix TLS service has its own sublimit of 256. Set
+<code>XRAY_SERVER_LOCAL_TLS_SESSIONS</code> from 256 to the lesser of
+65536 and the overall session limit to increase it. Remote services
+stay capped at 256. Raising either limit requires a soft file descriptor
+limit of at least four times the overall session limit plus 2048.
+Check available memory, ephemeral ports for local forwarding and
+traffic under expected load first. Run the config check in the same
+container with the same environment and resource limits as the service.
 
 ## Internet check on a test host
 
