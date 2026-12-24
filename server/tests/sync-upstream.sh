@@ -28,7 +28,11 @@ export PATH="$tmp/bin:$PATH"
 git init -q -b main "$tmp/source"
 cd "$tmp/source"
 echo original > client
-git add client
+echo original > README.md
+echo original > AGENTS.md
+mkdir .github
+echo original > .github/FUNDING.yml
+git add client README.md AGENTS.md .github/FUNDING.yml
 git commit -qm base
 base="$(git rev-parse HEAD)"
 git clone -q "$tmp/source" "$tmp/fork"
@@ -40,6 +44,7 @@ cat > server/tools/verify.sh <<'CHECK'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ -f server/feature ]]
+[[ "$(cat README.md)" == fork && "$(cat AGENTS.md)" == fork && ! -e .github/FUNDING.yml ]]
 [[ "$(cat client)" != broken ]]
 if [[ -n "${REQUIRE_KERNEL:-}" ]]; then
     [[ "$*" == --xanmod ]]
@@ -47,7 +52,10 @@ if [[ -n "${REQUIRE_KERNEL:-}" ]]; then
 fi
 CHECK
 echo feature > server/feature
-git add server
+echo fork > README.md
+echo fork > AGENTS.md
+git rm -q .github/FUNDING.yml
+git add server README.md AGENTS.md
 git commit -qm fork
 current="$(git rev-parse HEAD)"
 update() {
@@ -61,6 +69,7 @@ unchanged() {
     [[ "$(git branch --show-current)" == server ]]
     [[ "$(git worktree list --porcelain | grep -c '^worktree ')" == 1 ]]
     [[ -f server/feature ]]
+    [[ "$(cat README.md)" == fork && "$(cat AGENTS.md)" == fork && ! -e .github/FUNDING.yml ]]
     [[ -z "$(git for-each-ref refs/xray-preview)" ]]
 }
 sync_test() { bash server/tools/sync-upstream.sh "$@" >"$tmp/output" 2>&1 || { cat "$tmp/output"; return 1; }; }
@@ -77,6 +86,9 @@ preview() {
     tree="$(sed -n 's/^Verified preview.*--expect-tree \([0-9a-f]*\).*$/\1/p' "$tmp/output")"
     [[ "${#tree}" == 40 ]]
 }
+echo updated > "$tmp/source/README.md"
+echo updated > "$tmp/source/AGENTS.md"
+echo updated > "$tmp/source/.github/FUNDING.yml"
 update safe
 preview
 export REQUIRE_KERNEL=pass
@@ -130,4 +142,4 @@ grep -q 'server directory' "$tmp/output"
 git remote set-url upstream https://example.invalid/untrusted.git
 reject --check
 grep -q 'unexpected upstream' "$tmp/output"
-echo "PASS preview, XanMod gate, clean apply, repeat, SHA and tree drift, history rewind, dirty tree, broken tests, merge conflict, collision, remote"
+echo "PASS fork docs, funding removal, preview, XanMod gate, clean apply, repeat, SHA and tree drift, history rewind, dirty tree, broken tests, merge conflict, collision, remote"

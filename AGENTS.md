@@ -1,20 +1,15 @@
-# Repository write scope
+# Работа с форком
 
-Write access is restricted to these repositories:
+Работай в `Makhkets/xray-rust` на ветке `server`. Перед записью проверь `git remote -v`, ветку и чистоту рабочей директории. Ветка `main` хранит оригинал. Не отправляй изменения в `upstream`. Не публикуй адреса нод, ключи, токены, UUID клиентов, профили, подписки или необработанные логи.
 
-- `aimalygin/xray-rust` (`/Users/antonmalygin/xray-rust` and its worktrees).
-- `aimalygin/xray-rust-mobile` (`/Users/antonmalygin/xray-rust-mobile` and its worktrees).
-- `aimalygin/xray-rust-kmp` (`/Users/antonmalygin/xray-rust-kmp` and its worktrees).
+## Как установить ядро
 
-Reading other repositories is allowed when relevant to the task, including
-inspecting code, searching, comparing implementations, and fetching reference
-material.
+1. Уточни целевую ноду по адресу, имени и идентификатору панели. Прочти [инструкцию](server/INSTALL.md) и [ограничения](server/README.md#scope-of-the-test) для выбранного тега. Нужен серверный артефакт Linux amd64. Сверь SHA-256 и образ Node.
+2. Если ноды ещё нет, создай её по инструкции. Получи секрет прямо на целевом хосте. Ограничь порт управления адресом панели. Подготовь сертификат и локальный сайт, если профиль использует TLS. Подключи штатную ноду и проверь её до замены.
+3. Для существующей ноды зафиксируй образ, версию, параметры запуска и все активные входы. Сохрани защищённую резервную копию. Сравни каждый протокол, транспорт, маршрут и TLS-назначение с возможностями сборки. Если обязательное свойство отсутствует, сохрани прежнее ядро.
+4. Обновляй только одну ноду за раз. Изменение `geodata.core` общего профиля затрагивает всех участников. В таком случае используй локальное подключение файла только для чтения. Не меняй веса, профили и клиентские настройки. Пересоздание контейнера прерывает сеансы.
+5. Сравни до и после SHA-256 процесса на каждом порту, статус панели, реестр, онлайн, трафик, RSS, CPU и ошибки. С внешней машины проверь свежую подписку, SNI, сертификат, IP выхода, загрузку страницы и файла, UDP и совместимость со старыми клиентами. При сбое выполни откат и повтори проверки. До исправления причины останови переход на аналогичных нодах.
 
-Keep repository modifications and GitHub write operations within the three
-repositories above. This includes source edits, commits, pushes, branch/tag
-changes, pull-request or issue changes, workflow dispatches, and releases.
-Writing to another repository requires a new explicit instruction from the user.
+## Как обновить исходники
 
-Before a write operation, verify the target repository. Use an explicit
-repository path or `--repo` argument where available; broader account access
-does not authorize writes to other repositories.
+Запусти `bash server/tools/sync-upstream.sh --check --xanmod` по [инструкции](server/README.md). Проверь изменения и тесты. Для принятия используй только команду с обоими хэшами из успешного предпросмотра. Публикуй изменения только в `origin` без force. Обновление Git и установка на узел выполняются отдельно.

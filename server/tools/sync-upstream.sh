@@ -90,8 +90,22 @@ git worktree add --quiet --detach "$tree" "$base"
 candidate() { git -C "$tree" "$@"; }
 if ! git merge-base --is-ancestor "$tip" "$base"; then
     # Ignore machine-local automatic conflict resolutions for this preview.
-    candidate -c rerere.enabled=false merge --no-ff --no-commit "$tip" ||
-        fail 'merge conflict in candidate, server is untouched'
+    if ! candidate -c rerere.enabled=false merge --no-ff --no-commit "$tip"; then
+        # A failed merge is recoverable only for these fork-owned paths.
+        [[ "$(candidate rev-parse --verify -q MERGE_HEAD)" == "$tip" &&
+           -n "$(candidate ls-files -u)" ]] || fail 'could not prepare candidate merge'
+        if [[ -n "$(candidate ls-files -u -- . ':(exclude)README.md' \
+                  ':(exclude)AGENTS.md' ':(exclude).github/FUNDING.yml')" ]]; then
+            fail 'merge conflict in candidate, server is untouched'
+        fi
+    fi
+    # Also handle clean upstream edits to the fork's landing page and
+    # instructions. Only the disposable worktree is changed here.
+    candidate restore --source="$base" --staged --worktree -- README.md AGENTS.md
+    candidate rm --quiet --force --ignore-unmatch -- .github/FUNDING.yml
+    [[ -z "$(candidate ls-files -u)" ]] || fail 'merge conflict in candidate, server is untouched'
+    candidate diff --quiet "$base" -- README.md AGENTS.md .github/FUNDING.yml ||
+        fail 'fork documentation drift'
     if [[ "$refresh" == yes ]]; then
         (cd "$tree" && cargo metadata --format-version 1 --manifest-path server/Cargo.toml >/dev/null)
         candidate diff -- server/Cargo.lock
