@@ -31,6 +31,7 @@ SUM
 )
 [[ "$XRAY_REFERENCE" == "$XRAY_LOCATION_ASSET/xray" ]] || { echo "Use the pinned file named xray" >&2; exit 1; }
 bash server/tests/sync-upstream.sh
+python3 -IB server/tests/test-remnanode.py
 mkdir "$work/sdk"
 cp server/tools/sdk/package*.json "$work/sdk/"
 npm ci --prefix "$work/sdk" --ignore-scripts --no-audit --no-fund
