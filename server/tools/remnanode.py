@@ -22,8 +22,8 @@ import sys
 import tempfile
 import time
 
-TAG = "server-v0.1.3-rc.1"
-SHA = "50e46ee6adbebb560fd189b5f10051afc255c995fe45d7d9c927262c1241a293"
+TAG = "server-v0.1.4-rc.1"
+SHA = "66f046b5c948a5680e4e799a16ab8b01209f1ade8dfb008feb51fb9a647a05fd"
 URL = f"https://github.com/Makhkets/xray-rust/releases/download/{TAG}/xray-rust-server-linux-amd64"
 PROJECT = Path("/opt/remnanode")
 STORE = Path("/opt/xray-rust")
@@ -50,7 +50,8 @@ IMAGES = {
     "0cdf386dd49f360fc885bb34bde21132e478e40f0deac62d616086ec0fa9257e": STOCK_341,
 }
 DUAL = "XRAY_SERVER_DUAL_PORTS"
-CONTROL = (DUAL, "XRAY_SERVER_REALITY_TARGETS", "XRAY_SERVER_LEGACY_CERT_NAME",
+NOFILE = "XRAY_SERVER_NOFILE_SOFT"
+CONTROL = (DUAL, NOFILE, "XRAY_SERVER_REALITY_TARGETS", "XRAY_SERVER_LEGACY_CERT_NAME",
            "XRAY_SERVER_LEGACY_IPV4", "XRAY_SERVER_MAX_SESSIONS", "XRAY_SERVER_LOCAL_TLS_SESSIONS")
 FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 
@@ -221,6 +222,10 @@ def make_overlay(pin, core, settings, compat=None):
         require(set(settings) <= set(CONTROL) and all(
             isinstance(v, str) and 0 < len(v) <= 16384 and not any(ch in v for ch in "$\n\r\0")
             for v in settings.values()), "Invalid server settings")
+        if NOFILE in settings:
+            floor = settings[NOFILE]
+            require(re.fullmatch(r"[0-9]{6,7}", floor) and 133120 <= int(floor) <= 1048576,
+                    "Invalid XRAY_SERVER_NOFILE_SOFT")
         svc["environment"] = settings.copy()
     if compat:
         require(re.fullmatch(r"[a-f0-9]{64}", compat) and compat != core, "Invalid helper digest")
@@ -451,6 +456,17 @@ def stage(data, source=None):
     return check_bundle(data)
 
 
+def check_limits(line):
+    match = re.fullmatch(rb"NOFILE ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)", line.strip())
+    require(match, "Unknown limits response")
+    inherited, effective, hard, sessions, local = map(int, match.groups())
+    require(0 < inherited <= effective <= hard and 256 <= local <= sessions <= 196608,
+            "Invalid server limits")
+    require(effective >= 4 * sessions + 2048,
+            "Low NOFILE in candidate container. Review XRAY_SERVER_NOFILE_SOFT and hard limit.")
+    say("NOFILE", inherited, "to", effective, "hard", hard, "sessions", sessions)
+
+
 def test_image(data, settings, test_config=None):
     binary = check_bundle(data)
     entrypoint = "/usr/local/bin/check-core" if data.get("helper") else "/tmp/check-core"
@@ -472,6 +488,11 @@ def test_image(data, settings, test_config=None):
             "Unexpected version")
     say("CANDIDATE", version)
     say(docker(*cmd, "platform").decode().strip())
+    try:
+        limits = docker(*cmd, "limits")
+    except Stop as exc:
+        raise Stop("Candidate limits check failed. Review NOFILE and session limits.") from exc
+    check_limits(limits)
     if test_config is not None:
         payload = secure(test_config.absolute(), private=True).read_bytes()
         reply = docker(*cmd, "run", "-test", "-config", "stdin:", data=payload, timeout=90)

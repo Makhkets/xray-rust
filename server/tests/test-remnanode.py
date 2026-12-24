@@ -46,6 +46,23 @@ class Installer(unittest.TestCase):
         dest["image"] = self.pin
         return tree
 
+    def test_process_nofile_setting(self):
+        overlay = app.make_overlay(self.pin, app.SHA, {app.NOFILE: "524287"})
+        service = overlay["services"][app.SERVICE]
+        self.assertEqual(service["environment"], {app.NOFILE: "524287"})
+        self.assertNotIn("ulimits", service)
+        for value in ("133119", "1048577", "524288 ", "infinity", "٠١٣٣١٢٠", 524288):
+            with self.assertRaises(app.Stop):
+                app.make_overlay(self.pin, app.SHA, {app.NOFILE: value})
+
+    def test_inherited_container_limits(self):
+        app.check_limits(b"NOFILE 1024 524287 524288 65536 24576\n")
+        app.check_limits(b"NOFILE 133120 133120 133120 32768 256")
+        for bad in (b"", b"NOFILE 1024 1024 524288 32768 256", b"NOFILE 1024 133120 1024 32768 256",
+                    b"NOFILE 524288 133120 524288 32768 256", b"NOFILE 1024 133120 524288 65536 256"):
+            with self.assertRaises(app.Stop):
+                app.check_limits(bad)
+
     def test_allowed_diff_preserves_original(self):
         tree = self.merged()
         original = copy.deepcopy(tree)

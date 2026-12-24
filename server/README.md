@@ -359,6 +359,16 @@ Check available memory, ephemeral ports for local forwarding and
 traffic under expected load first. Run the config check in the same
 container with the same environment and resource limits as the service.
 
+A running Go core may already have raised its soft file limit. Check
+the limits inherited from the launcher in a fresh container. With no
+override the server preserves them. To raise the soft limit in the
+server process, set `XRAY_SERVER_NOFILE_SOFT` to a decimal floor from
+133120 to 1048576. A higher existing limit is preserved. Values above
+the inherited hard limit are rejected. The hard limit is never changed.
+`xray-rust-server limits` prints NOFILE followed by the inherited soft,
+effective soft, hard, total session and local TLS limits. The installer
+checks the four-per-session budget plus 2048 even for default capacity.
+
 ## Internet check on a test host
 
 The offline suite never runs this step. On an authorized test host, run
