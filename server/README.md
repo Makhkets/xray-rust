@@ -10,6 +10,13 @@ outbound streams, probes and connection timeouts. The feature-gated adapters
 in this directory are the only code compiled inside the client core. The
 server workspace and its dependency lock are independent.
 
+Version 0.1.7 fixes direct TCP on servers where the first DNS address
+is unreachable. The server checks the first address and one alternate
+from the other IP family from the same lookup. It starts the alternate
+after 300 ms or immediately on connection failure. Both attempts use
+the same outbound, port, address policy and handshake deadline. Only
+the winning connection receives client data. UDP is unchanged.
+
 Release 0.1.0 uses in-process TLS targets only. Version 0.1.1 adds
 WebSocket over TLS, opt-in separate TLS services, local PROXY listeners,
 TCP Fast Open, IP source binding and port-only re-dispatch. Upgrading

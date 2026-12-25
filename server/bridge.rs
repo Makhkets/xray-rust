@@ -95,6 +95,7 @@ impl Core {
 
 /// A lookup result tied to one immutable graph. Reusing the exact leaf for
 /// logging, accounting and opening avoids a second balancer selection.
+#[derive(Clone)]
 pub struct Route {
     node: OutboundNodeId,
     pub rule_index: Option<usize>,
@@ -207,7 +208,7 @@ impl Engine {
         })
     }
 
-    pub async fn resolve(&self, route: &Route) -> Result<SocketAddr, CoreError> {
+    pub async fn resolve(&self, route: &Route) -> Result<Vec<SocketAddr>, CoreError> {
         let target = &route.target;
         let outbound = match self.router.factory().cached_udp_outbound(route.node)? {
             outbound::UdpOutbound::Freedom(f) => f,
@@ -229,8 +230,15 @@ impl Engine {
         };
         let resolver = outbound::DomainStrategyResolver::new(self.dns.clone(), strategy);
         match &target.addr {
-            TargetAddr::Ip(ip) => Ok(SocketAddr::new(*ip, target.port)),
-            TargetAddr::Domain(host) => Ok(resolver.resolve(host, target.port).await?),
+            TargetAddr::Ip(ip) => Ok(vec![SocketAddr::new(*ip, target.port)]),
+            TargetAddr::Domain(host) if target.network == xray_routing::Network::Tcp => {
+                Ok(resolver
+                    .resolve_all(host, target.port)
+                    .await?
+                    .socket_addrs()
+                    .to_vec())
+            }
+            TargetAddr::Domain(host) => Ok(vec![resolver.resolve(host, target.port).await?]),
         }
     }
 

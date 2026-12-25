@@ -121,7 +121,7 @@ impl Session<'_> {
     ) -> Result<Leg> {
         let permit = self.udp_slots.clone().try_acquire_owned()?;
         let sniff = Sniff::udp(&self.input.sniffing, &key.1, &[first]).unwrap_or_default();
-        let route = self.route(&key.1, &sniff).await?;
+        let (route, _) = self.route(&key.1, &sniff).await?;
         let counter = self.meters.outbound(&route.tag);
         let socket = Arc::new(self.engine.open_udp(&route).await?);
         let key = Arc::new(key.clone());

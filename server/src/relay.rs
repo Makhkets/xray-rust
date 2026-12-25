@@ -2,6 +2,7 @@ use crate::config::Inbound;
 use crate::events::Event;
 use crate::registry::{Meters, Outbound, Traffic, User};
 use anyhow::{bail, ensure, Result};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -66,7 +67,7 @@ pub(crate) fn allowed(ip: IpAddr, test_loopback: bool) -> bool {
 }
 
 impl Session<'_> {
-    pub async fn route(&self, target: &Target, sniff: &Sniff) -> Result<Route> {
+    pub async fn route(&self, target: &Target, sniff: &Sniff) -> Result<(Route, Option<IpAddr>)> {
         let ctx = RouteContext {
             inbound_tag: Some(&self.input.tag),
             user: (!self.user.email.is_empty()).then_some(self.user.email.as_str()),
@@ -87,16 +88,19 @@ impl Session<'_> {
         if let TargetAddr::Domain(ref domain) = route.target.addr {
             route.target.addr = crate::vless::domain(domain)?;
         }
+        let mut alternate = None;
         if route.kind == OutboundNodeKind::Freedom {
             // Check and dial exactly the same address. Do not look up a
             // domain again between access control and connect.
-            let endpoint = self.engine.resolve(&route).await?;
-            route.target.addr = TargetAddr::Ip(endpoint.ip().to_canonical());
+            let endpoints = self.engine.resolve(&route).await?;
+            let (primary, fallback) = checked_pair(&endpoints, self.test_loopback)?;
+            route.target.addr = TargetAddr::Ip(primary);
+            alternate = fallback;
         }
         if let TargetAddr::Ip(ip) = route.target.addr {
             ensure!(allowed(ip, self.test_loopback), "nonpublic address");
         }
-        Ok(route)
+        Ok((route, alternate))
     }
 
     pub async fn tcp(&self, mut client: Box<dyn Stream>, target: Target) -> Result<()> {
@@ -126,9 +130,15 @@ impl Session<'_> {
             Sniff::default()
         };
         let mut remote = timeout(self.engine.handshake_timeout(), async {
-            let route = self.route(&target, &sniff).await?;
+            let (route, alternate) = self.route(&target, &sniff).await?;
             self.meters.events.hit(Event::TcpRoute);
-            let io = self.engine.open_tcp(&route).await?;
+            let io = if let Some(ip) = alternate {
+                let mut other = route.clone();
+                other.target.addr = TargetAddr::Ip(ip);
+                race(self.engine.open_tcp(&route), self.engine.open_tcp(&other)).await?
+            } else {
+                self.engine.open_tcp(&route).await?
+            };
             self.meters.events.hit(Event::TcpOpen);
             let mut stream = Counted {
                 io,
@@ -223,5 +233,71 @@ mod tests {
             false
         ));
         assert!(super::allowed("1.1.1.1".parse().unwrap(), false));
+    }
+}
+
+// Keep the selected outbound, port and strategy. Never re-resolve or try a
+// private answer. An invalid primary still rejects the entire connection.
+fn checked_pair(answers: &[SocketAddr], test: bool) -> Result<(IpAddr, Option<IpAddr>)> {
+    let first = answers
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("empty DNS answer"))?
+        .ip()
+        .to_canonical();
+    ensure!(allowed(first, test), "nonpublic address");
+    let other = answers
+        .iter()
+        .skip(1)
+        .map(|a| a.ip().to_canonical())
+        .find(|ip| ip.is_ipv4() != first.is_ipv4() && allowed(*ip, test));
+    Ok((first, other))
+}
+
+// One delayed alternate, within the original timeout. Only the winning
+// connection receives the buffered bytes. Dropping the loser cancels it.
+async fn race<T, E>(
+    first: impl Future<Output = Result<T, E>>,
+    other: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::pin!(first);
+    tokio::select! {
+        biased;
+        result = &mut first => return match result { Ok(value) => Ok(value), Err(_) => other.await },
+        _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    tokio::pin!(other);
+    tokio::select! {
+        result = &mut first => match result { Ok(value) => Ok(value), Err(_) => other.await },
+        result = &mut other => match result { Ok(value) => Ok(value), Err(_) => first.await },
+    }
+}
+
+#[cfg(test)]
+mod dual_stack {
+    use super::*;
+    #[test]
+    fn validates_both_families() {
+        let v6 = "[2606:4700:4700::1111]:443".parse::<SocketAddr>().unwrap();
+        let v4 = "1.1.1.1:443".parse::<SocketAddr>().unwrap();
+        let local = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        assert_eq!(
+            checked_pair(&[v6, local, v4], false).unwrap(),
+            (v6.ip(), Some(v4.ip()))
+        );
+        assert_eq!(checked_pair(&[v6, local], false).unwrap().1, None);
+        assert!(checked_pair(&[local, v6], false).is_err());
+        assert!(checked_pair(&[], false).is_err());
+        assert_eq!(checked_pair(&[v4, v6], false).unwrap().1, Some(v6.ip()));
+    }
+    #[tokio::test]
+    async fn fallback_only_before_data() {
+        use std::future::{pending, ready};
+        assert_eq!(race(ready(Ok::<_, ()>(1)), async { panic!() }).await, Ok(1));
+        assert_eq!(race(ready(Err(())), ready(Ok(2))).await, Ok(2));
+        assert_eq!(race(pending(), ready(Ok::<_, ()>(2))).await, Ok(2));
+        assert_eq!(
+            race(ready(Err(())), ready(Err::<i32, _>(()))).await,
+            Err(())
+        );
     }
 }
